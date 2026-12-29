@@ -303,8 +303,8 @@ class PrinterProbe:
             "average %.6f, median %.6f, standard deviation %.6f" % (
             max_value, min_value, range_value, avg_value, median, sigma))
     def probe_calibrate_finalize(self, kin_pos):
-        # if kin_pos is None:
-        #     return
+        if kin_pos is None:
+            return
         z_offset = self.probe_calibrate_z
         self.gcode.respond_info(
             "%s: z_offset: %.3f\n"
@@ -330,6 +330,8 @@ class PrinterProbe:
         manual_probe.ManualProbeHelper(self.printer, gcmd,
                                        self.probe_calibrate_finalize)
     def probe_zmax_finalize(self, kin_pos):
+        if kin_pos is None:
+            return
         toolhead = self.printer.lookup_object('toolhead')
         z_max_position = toolhead.get_position()
         self.gcode.respond_info(
@@ -341,6 +343,7 @@ class PrinterProbe:
     cmd_ZMAX_PROBE_CALIBRATE_help = "Calibrate the probe's z_max"
     def cmd_ZMAX_PROBE_CALIBRATE(self, gcmd):
         cmd = gcmd.get('SAVE', None)
+        manual_probe.verify_no_manual_probe(self.printer)
         speed = gcmd.get_float("PROBE_SPEED", self.speed, above=0.)
         lift_speed = self.get_lift_speed(gcmd)
         sample_retract_dist = gcmd.get_float("SAMPLE_RETRACT_DIST",
