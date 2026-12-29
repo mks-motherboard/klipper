@@ -112,6 +112,42 @@ class RecoveryModesTest(unittest.TestCase):
         self.assert_checkpoint(updated, self.data.rindex(b'TEST_CAPTURE'), 12)
         self.assert_cleared(self.read_record())
 
+    def test_short_layers_and_hop_restart(self):
+        self.print_file(';LAYER_COUNT:10', ';LAYER:0', 'G1 Z0.2', 'G1 X1 E1',
+                        'TEST_CAPTURE', 'G1 Z1', 'G1 X5', 'G1 Z0.2',
+                        'G1 X6 E2', 'TEST_CAPTURE', ';LAYER:1', 'G1 Z0.4',
+                        'G1 X7 E3', 'TEST_CAPTURE', 'M25', paused=True)
+        first, hopped, second = self.records
+        self.assertEqual(first, hopped)
+        self.assert_checkpoint(second, self.data.rindex(b'TEST_CAPTURE'), 7)
+        self.assertEqual(second['power_resume_z'], .4)
+        job = self.job
+        job._close()
+        job.sd.print_stats.reset()
+        job.store.loadVariables()
+        job.pos[:] = [0.] * 4
+        job.move.reset_last_position()
+        job.expected_z = .4
+        job.run_gcode(job.recover)
+        self.assertEqual(job.pos[2], .4)
+        self.assertEqual(job.sd.print_stats.info_current_layer, 2)
+        self.assertEqual(job.sd.print_stats.info_total_layer, 10)
+        self.assertEqual(job.sd.file_position, second['byte'])
+
+    def test_explicit_layer_precedes_comments(self):
+        self.print_file('SET_PRINT_STATS_INFO CURRENT_LAYER=5',
+                        ';LAYER_CHANGE', 'G1 Z1', 'G1 X1 E1', 'TEST_CAPTURE',
+                        'SET_PRINT_STATS_INFO CURRENT_LAYER=6',
+                        ';LAYER:6', 'G1 Z1.2', 'G1 X2 E2', 'TEST_CAPTURE')
+        self.assertEqual([r['resume_state']['current_layer']
+                          for r in self.records], [5, 6])
+
+    def test_unmarked_fast_z_change(self):
+        self.print_file('G1 Z0.2', 'G1 X1 E1', 'G1 Z0.4', 'G1 X2 E2',
+                        'TEST_CAPTURE')
+        self.assertEqual(self.records[0]['power_resume_z'], .4)
+        self.assertIsNone(self.records[0]['resume_state']['current_layer'])
+
     def test_no_log_macro_and_cold_start(self):
         job = self.job
         job.dispatch.register_command('LOG_Z', None)

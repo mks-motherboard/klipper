@@ -35,9 +35,13 @@ class VirtualSD:
         self.next_file_position = 0
         self.work_timer = None
         self.recovering = self.recovery_cancelled = False
+        self.recovery_stage = None
         self.legacy_recovery = False
         self.checkpoint_mode = 'off'
         self.next_checkpoint = 0.
+        self.checkpoint_z = None
+        self.checkpoint_layer = None
+        self.retry_checkpoint = 0.
         # Error handling
         gcode_macro = self.printer.load_object(config, 'gcode_macro')
         self.gcode = self.printer.lookup_object('gcode')
@@ -218,7 +222,15 @@ class VirtualSD:
                 or self.save_variables.pending is not None):
             return
         now = self.reactor.monotonic()
-        self.next_checkpoint = now + 1.
+        layer = self.print_stats.info_current_layer
+        # Ignore travel hops. Continuous sloped extrusion (vase mode)
+        # keeps the timed cadence instead of syncing every segment.
+        if now < self.retry_checkpoint or (
+                now < self.next_checkpoint and layer == self.checkpoint_layer
+                and (before[2] != pos[2] or self.checkpoint_z is None
+                     or abs(pos[2] - self.checkpoint_z) < .00001)):
+            return
+        self.retry_checkpoint = now + 1.
         status = self.printer.lookup_object('toolhead').get_status(now)
         if not set('xyz').issubset(status['homed_axes']):
             return
@@ -243,6 +255,9 @@ class VirtualSD:
                 return
         saved['power_resume_z'] = move.get_status(now)['gcode_position'].z
         self.save_variables.save_checkpoint(saved)
+        self.checkpoint_z = pos[2]
+        self.checkpoint_layer = layer
+        self.retry_checkpoint = 0.
         self.next_checkpoint = now + CHECKPOINT_INTERVAL
     # G-Code commands
     def cmd_error(self, gcmd):
@@ -287,6 +302,9 @@ class VirtualSD:
         state = {
             'version': RECOVERY_VERSION,
             'source': source,
+            'explicit_layer': self.print_stats.explicit_layer,
+            'current_layer': self.print_stats.info_current_layer,
+            'total_layer': self.print_stats.info_total_layer,
             'filename': saved['filename'], 'byte': saved['byte'],
             'movement': self.print_stats.gcode_move.snapshot_recovery_state(),
             'extruder': toolhead.get_status(now)['extruder'],
@@ -421,6 +439,19 @@ class VirtualSD:
                 raise gcmd.error("Recovery file changed")
             logging.info('Recovery complete: %s at byte %d', name, saved['byte'])
             self.print_stats.set_current_file(name)
+            current, total = state.get('current_layer'), state.get('total_layer')
+            if type(total) is int and total > 0:
+                self.print_stats.info_total_layer = total
+            if (type(current) is int and current >= 0
+                    and current <= (self.print_stats.info_total_layer or current)):
+                self.print_stats.info_current_layer = current
+            self.print_stats.explicit_layer = state.get('explicit_layer') is True
+            self.checkpoint_layer = self.print_stats.info_current_layer
+            self.checkpoint_z = state['movement']['last_position'][2]
+            self.retry_checkpoint = 0.
+            logging.info("Resume Z=%.4f layer=%s/%s source=%s",
+                         self.checkpoint_z, self.checkpoint_layer,
+                         self.print_stats.info_total_layer, state.get('source'))
             self.current_file = f
             self.file_size = size
             self.file_position = self.next_file_position = saved['byte']
@@ -513,6 +544,9 @@ class VirtualSD:
         self.file_size = fsize
         self.checkpoint_mode = None
         self.next_checkpoint = 0.
+        self.checkpoint_z = None
+        self.checkpoint_layer = None
+        self.retry_checkpoint = 0.
         self.print_stats.set_current_file(filename)
         try:
             # Starting a new job with the same filename must invalidate the
@@ -623,10 +657,11 @@ class VirtualSD:
                 self.file_size, self.file_position + len(line.encode('utf8')) + 1)
             self.next_file_position = next_file_position
             before = None
-            if (self.checkpoint_mode == 'auto'
-                    and self.reactor.monotonic() >= self.next_checkpoint
-                    and PRINT_MOVE.match(line)):
-                before = tuple(self.print_stats.gcode_move.last_position)
+            if self.checkpoint_mode == 'auto':
+                if line.lstrip().startswith(';'):
+                    self._layer_comment(line)
+                elif PRINT_MOVE.match(line):
+                    before = tuple(self.print_stats.gcode_move.last_position)
             try:
                 self.gcode.run_script(line)
             except self.gcode.error as e:
@@ -658,7 +693,7 @@ class VirtualSD:
                 try:
                     self._auto_checkpoint(before)
                 except Exception:
-                    self.next_checkpoint = self.reactor.monotonic() + CHECKPOINT_INTERVAL
+                    self.retry_checkpoint = self.reactor.monotonic() + CHECKPOINT_INTERVAL
                     logging.exception("Unable to save automatic SD checkpoint")
         logging.info("Exiting SD card print (position %d)", self.file_position)
         self.work_timer = None
