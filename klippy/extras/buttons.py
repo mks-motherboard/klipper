@@ -45,13 +45,12 @@ class MCU_buttons:
         cmd_queue = self.mcu.alloc_command_queue()
         self.ack_cmd = self.mcu.lookup_command(
             "buttons_ack oid=%c count=%c", cq=cmd_queue)
-        clock = self.mcu.get_query_slot(self.oid)
         rest_ticks = self.mcu.seconds_to_clock(QUERY_TIME)
-        self.mcu.add_config_cmd(
+        self.mcu.add_timed_init_cmd(lambda:
             "buttons_query oid=%d clock=%d"
             " rest_ticks=%d retransmit_count=%d invert=%d" % (
-                self.oid, clock, rest_ticks, RETRANSMIT_COUNT,
-                self.invert), is_init=True)
+                self.oid, self.mcu.get_query_slot(self.oid), rest_ticks, RETRANSMIT_COUNT,
+                self.invert))
         self.mcu.register_response(self.handle_buttons_state,
                                    "buttons_state", self.oid)
     def handle_buttons_state(self, params):

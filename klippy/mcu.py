@@ -428,9 +428,9 @@ class MCU_pwm:
                    self._start_value * self._pwm_max,
                    self._shutdown_value * self._pwm_max, mdur_ticks))
             svalue = int(self._start_value * self._pwm_max + 0.5)
-            self._mcu.add_config_cmd("queue_pwm_out oid=%d clock=%d value=%d"
-                                     % (self._oid, self._last_clock, svalue),
-                                     on_restart=True)
+            self._mcu.add_timed_init_cmd(
+                lambda: self._get_start_command("queue_pwm_out", "value", svalue),
+                on_restart=True)
             self._set_cmd = self._mcu.lookup_command(
                 "queue_pwm_out oid=%c clock=%u value=%hu", cq=cmd_queue)
             return
@@ -455,13 +455,19 @@ class MCU_pwm:
             % (self._oid, cycle_ticks))
         self._last_cycle_ticks = cycle_ticks
         svalue = int(self._start_value * cycle_ticks + 0.5)
-        self._mcu.add_config_cmd(
-            "queue_digital_out oid=%d clock=%d on_ticks=%d"
-            % (self._oid, self._last_clock, svalue), is_init=True)
+        self._mcu.add_timed_init_cmd(
+            lambda: self._get_start_command("queue_digital_out", "on_ticks", svalue))
         self._set_cmd = self._mcu.lookup_command(
             "queue_digital_out oid=%c clock=%u on_ticks=%u", cq=cmd_queue)
         self._set_cycle_ticks = self._mcu.lookup_command(
             "set_digital_out_pwm_cycle oid=%c cycle_ticks=%u", cq=cmd_queue)
+    def _get_start_command(self, command, value_name, value):
+        # Config transmission may take longer than the initial scheduling lead.
+        curtime = self._mcu.get_printer().get_reactor().monotonic()
+        printtime = self._mcu.estimated_print_time(curtime)
+        self._last_clock = self._mcu.print_time_to_clock(printtime + 0.200)
+        return "%s oid=%d clock=%d %s=%d" % (
+            command, self._oid, self._last_clock, value_name, value)
     def set_pwm(self, print_time, value, cycle_time=None):
         clock = self._mcu.print_time_to_clock(print_time)
         minclock = self._last_clock
@@ -520,7 +526,6 @@ class MCU_adc:
         self._oid = self._mcu.create_oid()
         self._mcu.add_config_cmd("config_analog_in oid=%d pin=%s" % (
             self._oid, self._pin))
-        clock = self._mcu.get_query_slot(self._oid)
         sample_ticks = self._mcu.seconds_to_clock(self._sample_time)
         mcu_adc_max = self._mcu.get_constant_float("ADC_MAX")
         max_adc = self._sample_count * mcu_adc_max
@@ -529,12 +534,12 @@ class MCU_adc:
         min_sample = max(0, min(0xffff, int(self._min_sample * max_adc)))
         max_sample = max(0, min(0xffff, int(
             math.ceil(self._max_sample * max_adc))))
-        self._mcu.add_config_cmd(
+        self._mcu.add_timed_init_cmd(lambda:
             "query_analog_in oid=%d clock=%d sample_ticks=%d sample_count=%d"
             " rest_ticks=%d min_value=%d max_value=%d range_check_count=%d" % (
-                self._oid, clock, sample_ticks, self._sample_count,
-                self._report_clock, min_sample, max_sample,
-                self._range_check_count), is_init=True)
+                self._oid, self._mcu.get_query_slot(self._oid), sample_ticks,
+                self._sample_count, self._report_clock, min_sample, max_sample,
+                self._range_check_count))
         self._mcu.register_response(self._handle_analog_in_state,
                                     "analog_in_state", self._oid)
     def _handle_analog_in_state(self, params):
@@ -596,6 +601,7 @@ class MCU:
         self._config_cmds = []
         self._restart_cmds = []
         self._init_cmds = []
+        self._timed_init_cmds = []
         self._mcu_freq = 0.
         # Move command queuing
         ffi_main, self._ffi_lib = chelper.get_ffi()
@@ -711,6 +717,17 @@ class MCU:
             # Transmit init messages
             for c in self._init_cmds:
                 self._serial.send(c)
+            # The get_config response on the default queue confirms that all
+            # preceding config/init messages have reached the MCU. Only then
+            # calculate the clocks for time-sensitive startup commands.
+            timed_cmds = [cb for cb, restart_only in self._timed_init_cmds
+                          if not restart_only or prev_crc is not None]
+            if timed_cmds and not self.is_fileoutput():
+                params = self._send_get_config()
+                if not params['is_config'] or params['crc'] != config_crc:
+                    raise error("Unable to configure MCU '%s'" % (self._name,))
+            for cb in timed_cmds:
+                self._serial.send(cb())
         except msgproto.enumeration_error as e:
             enum_name, enum_value = e.get_enum_params()
             if enum_name == 'pin':
@@ -848,6 +865,9 @@ class MCU:
             self._restart_cmds.append(cmd)
         else:
             self._config_cmds.append(cmd)
+    def add_timed_init_cmd(self, callback, on_restart=False):
+        # The callback builds a command with a fresh MCU clock after config.
+        self._timed_init_cmds.append((callback, on_restart))
     def get_query_slot(self, oid):
         slot = self.seconds_to_clock(oid * .01)
         t = int(self.estimated_print_time(self._reactor.monotonic()) + 1.5)

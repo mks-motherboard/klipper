@@ -44,14 +44,13 @@ class SensorBase:
         self.mcu.add_config_cmd(
             "config_thermocouple oid=%u spi_oid=%u thermocouple_type=%s" % (
                 self.oid, self.spi.get_oid(), self.chip_type))
-        clock = self.mcu.get_query_slot(self.oid)
         self._report_clock = self.mcu.seconds_to_clock(REPORT_TIME)
-        self.mcu.add_config_cmd(
+        self.mcu.add_timed_init_cmd(lambda:
             "query_thermocouple oid=%u clock=%u rest_ticks=%u"
             " min_value=%u max_value=%u max_invalid_count=%u" % (
-                self.oid, clock, self._report_clock,
+                self.oid, self.mcu.get_query_slot(self.oid), self._report_clock,
                 self.min_sample_value, self.max_sample_value,
-                MAX_INVALID_COUNT), is_init=True)
+                MAX_INVALID_COUNT))
     def _handle_spi_response(self, params):
         if params['fault']:
             self.handle_fault(params['value'], params['fault'])
