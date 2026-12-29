@@ -3,9 +3,12 @@
 # Copyright (C) 2018  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import os, logging, io, math
+import os, logging, io
 
 VALID_GCODE_EXTS = ['gcode', 'g', 'gco']
+RECOVERY_VERSION = 2
+RECOVERY_HEATERS = {'e1_temp': 'extruder', 'e2_temp': 'extruder1',
+                    'bed_temp': 'heater_bed'}
 
 class VirtualSD:
     def __init__(self, config):
@@ -160,9 +163,8 @@ class VirtualSD:
         pos = saved.get('byte')
         size = os.fstat(f.fileno()).st_size
         if (type(pos) is not int or not 0 < pos < size
-                or ('resume_mtime_ns' in saved and saved['resume_mtime_ns']
-                    != os.fstat(f.fileno()).st_mtime_ns)
-                or saved.get('resume_size', size) != size):
+                or saved.get('resume_mtime_ns') != os.fstat(f.fileno()).st_mtime_ns
+                or saved.get('resume_size') != size):
             raise gcmd.error("Invalid recovery offset or changed file")
         f.buffer.seek(pos - 1)
         if f.buffer.read(1) != b'\n':
@@ -257,23 +259,23 @@ class VirtualSD:
         macro = self.printer.lookup_object('gcode_macro RESUME_INTERRUPTED', None)
         if macro is None or 'RESUME_INTERRUPTED' not in self.gcode.gcode_handlers:
             raise gcmd.error("Missing RESUME_INTERRUPTED")
-        keys = ['power_resume_z', 'e1_temp', 'bed_temp']
-        if macro.dual_temperature:
-            keys.append('e2_temp')
-        for key in keys:
-            value = saved.get(key)
-            if type(value) not in (int, float) or not math.isfinite(value):
-                raise gcmd.error("Invalid recovery value: " + key)
         toolhead = self.printer.lookup_object('toolhead')
         status = toolhead.get_status(self.reactor.monotonic())
-        if not (status['axis_minimum'][2] <= saved['power_resume_z']
-                <= status['axis_maximum'][2]):
-            raise gcmd.error("Recovery Z outside axis limits")
+        variables = self._recovery_variables(gcmd, saved, status, macro)
+        state = saved['resume_state']
         probe = self.printer.lookup_object('probe', None)
         if macro.requires_zmax:
             if (not probe or not probe.zmax_pin
                     or 'ZMAX_PROBE_CALIBRATE' not in self.gcode.gcode_handlers):
                 raise gcmd.error("Missing Z MAX probe")
+            config = self.printer.lookup_object('configfile')
+            raw = config.get_status(self.reactor.monotonic())['config']
+            try:
+                zmax = float(raw['probe']['z_max_position'])
+            except (KeyError, TypeError, ValueError):
+                raise gcmd.error("Missing Z MAX calibration")
+            if not variables['power_resume_z'] <= zmax <= status['axis_maximum'][2]:
+                raise gcmd.error("Z MAX calibration or recovery clearance out of range")
             if probe.query_zmax():
                 raise gcmd.error("Z MAX already triggered: check QUERY_ZMAX_PROBE")
         elif not macro.direct_z:
@@ -390,7 +392,12 @@ class VirtualSD:
         self.file_size = fsize
         self.print_stats.set_current_file(filename)
         try:
-            self.gcode.run_script_from_command("SAVE_LOCATION")
+            # Starting a new job with the same filename must invalidate the
+            # previous offset even if PRINT_START has not run yet.
+            with self.save_variables.transaction():
+                if self.save_variables.was_interrupted:
+                    self.save_variables.pending['was_interrupted'] = False
+                self.gcode.run_script_from_command("SAVE_LOCATION")
         except self.gcode.error:
             self._reset_file()
             raise

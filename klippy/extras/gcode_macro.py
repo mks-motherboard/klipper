@@ -123,13 +123,13 @@ class GCodeMacro:
         gcode_macro = printer.load_object(config, 'gcode_macro')
         self.template = gcode_macro.load_template(config, 'gcode')
         if self.alias == 'RESUME_INTERRUPTED':
-            script = '\n'.join(
+            lines = [
                 ' '.join(line.split('#')[0].split(';')[0].upper().split())
-                for line in config.get('gcode').splitlines())
-            self.requires_zmax = 'ZMAX_PROBE_CALIBRATE' in script
-            self.direct_z = ('SET_KINEMATIC_POSITION Z={Z_HEIGHT}' in script
-                             and 'G28 X Y' in script)
-            self.dual_temperature = 'E2_TEMP' in script
+                for line in config.get('gcode').splitlines()]
+            self.requires_zmax = 'ZMAX_PROBE_CALIBRATE' in lines
+            self.direct_z = ('SET_KINEMATIC_POSITION Z={Z_HEIGHT}' in lines
+                             and 'G28 X Y' in lines)
+            self.dual_temperature = any('E2_TEMP' in line for line in lines)
         self.gcode = printer.lookup_object('gcode')
         self.rename_existing = config.get("rename_existing", None)
         self.cmd_desc = config.get("description", "G-Code macro")
@@ -185,9 +185,38 @@ class GCodeMacro:
         v = dict(self.variables)
         v[variable] = literal
         self.variables = v
+    def _run_recovery(self, gcmd, context):
+        # Check the rendered macro before executing any moves. K400 profiles
+        # may heat between the declared Z and XY homing.
+        script = self.template.render(context)
+        lines = [line.split(';')[0].strip() for line in script.splitlines()]
+        lines = [line for line in lines if line]
+        commands = [' '.join(line.upper().split()) for line in lines]
+        if 'G28 X Y' not in commands[1:]:
+            raise gcmd.error("Missing XY homing in recovery sequence")
+        if self.requires_zmax:
+            # The early K600 macro assigned a fictitious 50 mm and blindly
+            # travelled to zero before probing. Start the probe in place.
+            if commands[:3] == ['SET_KINEMATIC_POSITION Z=50', 'G1 Z0 F2000',
+                                'ZMAX_PROBE_CALIBRATE']:
+                lines[:2] = ['SET_KINEMATIC_POSITION Z=0']
+            elif commands[0] != 'ZMAX_PROBE_CALIBRATE':
+                raise gcmd.error("Unsupported Z MAX recovery sequence")
+        else:
+            # Declare physical Z, then lift before traversing the print.
+            store = self.printer.lookup_object('save_variables')
+            z = float(store.pending['power_resume_z'])
+            if commands[0] != ('SET_KINEMATIC_POSITION Z=%s' % z).upper():
+                raise gcmd.error("Unsupported direct Z recovery sequence")
+            lines[1:1] = ["G91", "G1 Z2 F300", "G90"]
+        self.gcode.run_script_from_command('\n'.join(lines))
     def cmd(self, gcmd):
         if self.in_script:
             raise gcmd.error("Macro %s called recursively" % (self.alias,))
+        if self.alias == 'RESUME_INTERRUPTED':
+            sd = self.printer.lookup_object('virtual_sdcard', None)
+            if sd is None or not sd.recovering:
+                raise gcmd.error("Use SDCARD_RECOVER_FILE for power recovery")
         kwparams = dict(self.variables)
         kwparams.update(self.template.create_template_context())
         kwparams['params'] = gcmd.get_command_parameters()
@@ -197,7 +226,9 @@ class GCodeMacro:
             store = None
             if self.alias in ('LOG_Z', 'PRINT_START', 'SAVE_LOCATION'):
                 store = self.printer.lookup_object('save_variables', None)
-            if store is None:
+            if self.alias == 'RESUME_INTERRUPTED':
+                self._run_recovery(gcmd, kwparams)
+            elif store is None:
                 self.template.run_gcode_from_command(kwparams)
             else:
                 with store.transaction():

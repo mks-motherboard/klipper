@@ -25,9 +25,9 @@ class SaveVariables:
                                desc=self.cmd_SAVE_VARIABLE_help)
     def loadVariables(self):
         allvars = {}
-        varfile = configparser.ConfigParser()
+        varfile = configparser.ConfigParser(interpolation=None)
         try:
-            varfile.read(self.filename)
+            varfile.read(self.filename, encoding='utf-8')
             if varfile.has_section('Variables'):
                 for name, val in varfile.items('Variables'):
                     allvars[name] = ast.literal_eval(val)
@@ -57,7 +57,7 @@ class SaveVariables:
         value = gcmd.get('VALUE')
         try:
             value = ast.literal_eval(value)
-        except ValueError as e:
+        except (SyntaxError, ValueError):
             raise gcmd.error("Unable to parse '%s' as a literal" % (value,))
         if self.pending is not None:
             self.pending[varname] = value
@@ -81,8 +81,12 @@ class SaveVariables:
             newvars.pop('byte', None)
             newvars.pop('resume_size', None)
             newvars.pop('resume_mtime_ns', None)
+            newvars.pop('resume_state', None)
         newvars.update(changes)
         if 'byte' in changes:
+            # Never attach an old motion snapshot to a new offset. Tool and
+            # mode macros also update individual keys between checkpoints.
+            newvars.pop('resume_state', None)
             sd = self.printer.lookup_object('virtual_sdcard', None)
             if sd and sd.current_file:
                 newvars['resume_size'] = sd.file_size
@@ -93,7 +97,12 @@ class SaveVariables:
                         sd.current_file.fileno()).st_mtime_ns
                 except OSError:
                     raise self.printer.command_error("Cannot read SD file metadata")
-        varfile = configparser.ConfigParser()
+                if (newvars.get('was_interrupted') is True
+                        and changes['byte'] == sd.file_position
+                        and 0 < sd.file_position < sd.file_size
+                        and sd.is_active() and not sd.must_pause_work):
+                    newvars['resume_state'] = sd.snapshot_recovery(newvars)
+        varfile = configparser.ConfigParser(interpolation=None)
         target = os.path.realpath(self.filename)
         directory = os.path.dirname(target)
         tmp = None
@@ -101,7 +110,7 @@ class SaveVariables:
             varfile.add_section('Variables')
             for name, val in sorted(newvars.items()):
                 varfile.set('Variables', name, repr(val))
-            with tempfile.NamedTemporaryFile(mode='w', dir=directory,
+            with tempfile.NamedTemporaryFile(mode='w', dir=directory, encoding='utf-8',
                                              delete=False) as f:
                 tmp = f.name
                 varfile.write(f)

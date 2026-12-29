@@ -3,7 +3,7 @@
 # Copyright (C) 2016-2021  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import logging
+import logging, math
 
 class GCodeMove:
     def __init__(self, config):
@@ -243,10 +243,8 @@ class GCodeMove:
             for pos, delta in enumerate(move_delta):
                 self.last_position[pos] += delta
             self.move_with_transform(self.last_position, speed)
-    cmd_SAVE_GCODE_STATE_help = "Save G-Code coordinate state"
-    def cmd_SAVE_GCODE_STATE(self, gcmd):
-        state_name = gcmd.get('NAME', 'default')
-        self.saved_states[state_name] = {
+    def _snapshot_state(self):
+        return {
             'absolute_coord': self.absolute_coord,
             'absolute_extrude': self.absolute_extrude,
             'base_position': list(self.base_position),
@@ -255,6 +253,72 @@ class GCodeMove:
             'speed': self.speed, 'speed_factor': self.speed_factor,
             'extrude_factor': self.extrude_factor,
         }
+    def snapshot_recovery_state(self):
+        state = self._snapshot_state()
+        state['e1_offset_position'] = list(self.e1_offset_position)
+        return state
+    def validate_recovery_state(self, state, status):
+        def finite(value):
+            return (type(value) in (int, float) and abs(value) < 1.e12
+                    and math.isfinite(value))
+        if not isinstance(state, dict):
+            raise self.printer.command_error("Missing recovery motion state")
+        for key in ('absolute_coord', 'absolute_extrude'):
+            if type(state.get(key)) is not bool:
+                raise self.printer.command_error("Invalid recovery mode: " + key)
+        for key in ('speed', 'speed_factor', 'extrude_factor'):
+            if not finite(state.get(key)) or state[key] <= 0.:
+                raise self.printer.command_error("Invalid recovery value: " + key)
+        for key in ('last_position', 'base_position', 'homing_position',
+                    'e1_offset_position'):
+            v = state.get(key)
+            if not isinstance(v, list) or len(v) != 4 or not all(map(finite, v)):
+                raise self.printer.command_error("Invalid recovery position: " + key)
+        for i, value in enumerate(state['last_position'][:3]):
+            maximum = status['axis_maximum'][i] - (2. if i == 2 else 0.)
+            if not status['axis_minimum'][i] <= value <= maximum:
+                raise self.printer.command_error(
+                    "Recovery position or Z clearance outside axis limits")
+    def restore_recovery_state(self, state):
+        toolhead = self.printer.lookup_object('toolhead')
+        status = toolhead.get_status(self.printer.get_reactor().monotonic())
+        self.validate_recovery_state(state, status)
+        if not set('xyz').issubset(status['homed_axes']):
+            raise self.printer.command_error("Recovery axes not homed")
+        sd = self.printer.lookup_object('virtual_sdcard')
+        target = state['last_position']
+        # Use transformed coordinates, independent of the recovery macro's
+        # G90/G91, G92 and tool offsets. Never drive the extruder on travel.
+        pos = list(self.position_with_transform())
+        def move_axis(axis, value, speed):
+            if sd.recovery_cancelled or self.printer.is_shutdown():
+                raise self.printer.command_error("Recovery interrupted")
+            if pos[axis] != value:
+                pos[axis] = value
+                self.move_with_transform(list(pos), speed)
+                toolhead.wait_moves()
+        move_axis(2, max(pos[2], target[2] + 2.), 5.)
+        # Traverse X at the lower Y, clear of the narrow rear travel area.
+        move_axis(1, min(pos[1], target[1]), 30.)
+        move_axis(0, target[0], 30.)
+        move_axis(1, target[1], 30.)
+        move_axis(2, target[2], 5.)
+        self.last_position = pos
+        self.base_position = list(state['base_position'])
+        # Rebase E on the live extruder, retaining the slicer's logical E.
+        self.base_position[3] += pos[3] - target[3]
+        self.homing_position = list(state['homing_position'])
+        self.e1_offset_position = list(state['e1_offset_position'])
+        self.record_position[2] = target[2] - self.base_position[2]
+        self.absolute_coord = state['absolute_coord']
+        self.absolute_extrude = state['absolute_extrude']
+        self.speed = state['speed']
+        self.speed_factor = state['speed_factor']
+        self.extrude_factor = state['extrude_factor']
+    cmd_SAVE_GCODE_STATE_help = "Save G-Code coordinate state"
+    def cmd_SAVE_GCODE_STATE(self, gcmd):
+        state_name = gcmd.get('NAME', 'default')
+        self.saved_states[state_name] = self._snapshot_state()
     cmd_RESTORE_GCODE_STATE_help = "Restore a previously saved G-Code state"
     def cmd_RESTORE_GCODE_STATE(self, gcmd):
         state_name = gcmd.get('NAME', 'default')
