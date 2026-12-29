@@ -4,13 +4,15 @@
 # Copyright (C) 2016-2020  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import os, logging, ast, configparser
+import os, logging, ast, configparser, tempfile
+from contextlib import contextmanager
 
 class SaveVariables:
     def __init__(self, config):
         self.printer = config.get_printer()
         self.filename = os.path.expanduser(config.get('filename'))
         self.allVariables = {}
+        self.pending = None
         self.was_interrupted = False
         try:
             if not os.path.exists(self.filename):
@@ -34,13 +36,21 @@ class SaveVariables:
             logging.exception(msg)
             raise self.printer.command_error(msg)
         self.allVariables = allvars
-        if 'was_interrupted' in allvars and 'byte' in allvars:
-            if self.allVariables['was_interrupted'] == True:
-                self.was_interrupted = True
-            else:
-                self.was_interrupted = False
-        else:
-            self.was_interrupted = False
+        self.was_interrupted = (allvars.get('was_interrupted') is True
+                                and 'byte' in allvars)
+    @contextmanager
+    def transaction(self, discard=False):
+        # Nested SAVE_LOCATION belongs to the outer PRINT_START snapshot.
+        if self.pending is not None:
+            yield
+            return
+        self.pending = {}
+        try:
+            yield
+            if self.pending and not discard:
+                self._save(self.pending)
+        finally:
+            self.pending = None
     cmd_SAVE_VARIABLE_help = "Save arbitrary variables to disk"
     def cmd_SAVE_VARIABLE(self, gcmd):
         varname = gcmd.get('VARIABLE')
@@ -49,24 +59,72 @@ class SaveVariables:
             value = ast.literal_eval(value)
         except ValueError as e:
             raise gcmd.error("Unable to parse '%s' as a literal" % (value,))
+        if self.pending is not None:
+            self.pending[varname] = value
+            return
+        self._save({varname: value})
+    def finish_job(self):
+        if self.allVariables.get('was_interrupted') is True:
+            try:
+                self._save({'was_interrupted': False})
+            except self.printer.command_error:
+                # A storage error must not interrupt heater/motor shutdown.
+                logging.exception("Unable to clear recovery checkpoint")
+                self.printer.lookup_object('gcode').respond_info(
+                    "Cannot clear recovery data. Do not resume this job.")
+    def _save(self, changes):
         newvars = dict(self.allVariables)
-        newvars[varname] = value
-        # Write file
+        # A new job must never inherit an offset from the previous job.
+        if ('was_interrupted' in changes
+                or changes.get('filename', newvars.get('filename'))
+                != newvars.get('filename')):
+            newvars.pop('byte', None)
+            newvars.pop('resume_size', None)
+            newvars.pop('resume_mtime_ns', None)
+        newvars.update(changes)
+        if 'byte' in changes:
+            sd = self.printer.lookup_object('virtual_sdcard', None)
+            if sd and sd.current_file:
+                newvars['resume_size'] = sd.file_size
+                newvars['filename'] = os.path.relpath(
+                    sd.current_file.name, sd.sdcard_dirname)
+                try:
+                    newvars['resume_mtime_ns'] = os.fstat(
+                        sd.current_file.fileno()).st_mtime_ns
+                except OSError:
+                    raise self.printer.command_error("Cannot read SD file metadata")
         varfile = configparser.ConfigParser()
-        varfile.add_section('Variables')
-        for name, val in sorted(newvars.items()):
-            varfile.set('Variables', name, repr(val))
+        target = os.path.realpath(self.filename)
+        directory = os.path.dirname(target)
+        tmp = None
         try:
-            f = open(self.filename, "w")
-            varfile.write(f)
-            f.close()
-            os.system("sync")
-        except:
-            msg = "Unable to save variable"
-            logging.exception(msg)
-            raise gcmd.error(msg)
+            varfile.add_section('Variables')
+            for name, val in sorted(newvars.items()):
+                varfile.set('Variables', name, repr(val))
+            with tempfile.NamedTemporaryFile(mode='w', dir=directory,
+                                             delete=False) as f:
+                tmp = f.name
+                varfile.write(f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+            tmp = None
+            if os.name == 'posix':
+                fd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        except (OSError, ValueError, configparser.Error):
+            logging.exception("Unable to save variable")
+            raise self.printer.command_error("Unable to save variable")
+        finally:
+            if tmp is not None and os.path.exists(tmp):
+                os.unlink(tmp)
         self.loadVariables()
     def get_status(self, eventtime):
+        if self.pending:
+            return {'variables': dict(self.allVariables, **self.pending)}
         return {'variables': self.allVariables}
 
 def load_config(config):
