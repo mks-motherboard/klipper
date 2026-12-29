@@ -186,13 +186,14 @@ class VirtualSD:
             if mode in ('COPY', 'MIRROR'):
                 return mode + '_MODE'
         return 'PRIMARY_MODE'
-    def snapshot_recovery(self, saved):
-        # Called under the same G-code mutex as the LOG_Z macro. Keep this
-        # snapshot independent of later SAVE_VARIABLE calls by tool macros.
+    def snapshot_recovery(self, saved, source='LOG_Z'):
+        # Capture the entire state at one command boundary, independent of
+        # later SAVE_VARIABLE calls by tool macros.
         now = self.reactor.monotonic()
         toolhead = self.printer.lookup_object('toolhead')
         state = {
             'version': RECOVERY_VERSION,
+            'source': source,
             'filename': saved['filename'], 'byte': saved['byte'],
             'movement': self.print_stats.gcode_move.snapshot_recovery_state(),
             'extruder': toolhead.get_status(now)['extruder'],
@@ -202,6 +203,9 @@ class VirtualSD:
         for key, name in RECOVERY_HEATERS.items():
             if name in heaters:
                 state[key] = heaters[name].get_temp(now)[1]
+                # LOG_Z without PRINT_START must not retain an older job's
+                # temperatures in the legacy fields of PowerOffData.cfg.
+                saved[key] = state[key]
         return state
     def _recovery_variables(self, gcmd, saved, status, macro):
         state = saved.get('resume_state')
@@ -327,6 +331,9 @@ class VirtualSD:
             self.current_file = f
             self.file_size = size
             self.file_position = self.next_file_position = saved['byte']
+            self.checkpoint_mode = ('auto' if state.get('source') == 'auto'
+                                    else 'LOG_Z')
+            self.next_checkpoint = self.reactor.monotonic() + CHECKPOINT_INTERVAL
             self.recovering = False
             self.do_resume()
             f = None

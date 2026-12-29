@@ -72,8 +72,12 @@ class SaveVariables:
                 logging.exception("Unable to clear recovery checkpoint")
                 self.printer.lookup_object('gcode').respond_info(
                     "Cannot clear recovery data. Do not resume this job.")
-    def _save(self, changes):
+    def save_checkpoint(self, saved):
+        # Only the SD worker may supply an already validated motion snapshot.
+        self._save(saved, snapshot=saved['resume_state'])
+    def _save(self, changes, snapshot=None):
         newvars = dict(self.allVariables)
+        sd = None
         # A new job must never inherit an offset from the previous job.
         if ('was_interrupted' in changes
                 or changes.get('filename', newvars.get('filename'))
@@ -101,7 +105,9 @@ class SaveVariables:
                         and changes['byte'] == sd.file_position
                         and 0 < sd.file_position < sd.file_size
                         and sd.is_active() and not sd.must_pause_work):
-                    newvars['resume_state'] = sd.snapshot_recovery(newvars)
+                    if snapshot is None:
+                        snapshot = sd.snapshot_recovery(newvars)
+                    newvars['resume_state'] = snapshot
         varfile = configparser.ConfigParser(interpolation=None)
         target = os.path.realpath(self.filename)
         directory = os.path.dirname(target)
@@ -131,6 +137,14 @@ class SaveVariables:
             if tmp is not None and os.path.exists(tmp):
                 os.unlink(tmp)
         self.loadVariables()
+        if sd is not None and 'resume_state' in self.allVariables:
+            # An indirect LOG_Z (timer or wrapper) takes over only after
+            # its first successful commit. A failed write leaves auto enabled.
+            sd.checkpoint_mode = snapshot['source']
+        if changes.get('was_interrupted') is False:
+            sd = self.printer.lookup_object('virtual_sdcard', None)
+            if sd is not None and sd.is_active():
+                sd.checkpoint_mode = 'off'
     def get_status(self, eventtime):
         if self.pending:
             return {'variables': dict(self.allVariables, **self.pending)}
