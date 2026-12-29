@@ -331,6 +331,11 @@ class GCodeDispatch:
         sd = self.printer.lookup_object('virtual_sdcard', None)
         if sd is not None and sd.recovering:
             raise gcmd.error("Unknown recovery command: %s" % (cmd,))
+        # Unknown tool changes or foreign probing moves must not be ignored
+        # while printing: the following moves may target the wrong tool/axis.
+        if sd is not None and sd.is_cmd_from_sd() and (
+                re.fullmatch(r'T[0-9]+', cmd) or cmd in ('G380', 'G392')):
+            raise gcmd.error("Unsupported print command %s. Check slicer printer profile" % (cmd,))
         gcmd.respond_info('Unknown command:"%s"' % (cmd,))
     def _cmd_mux(self, command, gcmd):
         key, values = self.mux_commands[command]
@@ -486,6 +491,10 @@ class GCodeIO:
         if self.pipe_is_active:
             try:
                 os.write(self.fd, (msg+"\n").encode())
+            except BlockingIOError:
+                # A slow PTY reader must not block the realtime reactor.
+                logging.info("G-code response pipe full; waiting for next input")
+                self.pipe_is_active = False
             except os.error:
                 logging.exception("Write g-code response")
                 self.pipe_is_active = False
