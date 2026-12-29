@@ -219,7 +219,7 @@ class GCodeDispatch:
             line = origline = line.strip()
             cpos = line.find(';')
             if cpos == 0 and 'max_z_height:' in line:
-                pattern = f"{re.escape('max_z_height: ')}(-?\d+(\.\d+)?)"
+                pattern = rf"{re.escape('max_z_height: ')}(-?\d+(\.\d+)?)"
                 use_match = re.search(pattern, line)
                 if use_match:
                     xyzmax_value = float(use_match.group(1))
@@ -231,7 +231,7 @@ class GCodeDispatch:
                 else:
                     xyzmax_value = 0
             elif cpos == 0 and 'max_x_length:' in line:
-                pattern = f"{re.escape('max_x_length: ')}(-?\d+(\.\d+)?)"
+                pattern = rf"{re.escape('max_x_length: ')}(-?\d+(\.\d+)?)"
                 use_match = re.search(pattern, line)
                 if use_match:
                     xyzmax_value = float(use_match.group(1))
@@ -243,7 +243,7 @@ class GCodeDispatch:
                 else:
                     xyzmax_value = 0
             elif cpos == 0 and 'max_y_width:' in line:
-                pattern = f"{re.escape('max_y_width: ')}(-?\d+(\.\d+)?)"
+                pattern = rf"{re.escape('max_y_width: ')}(-?\d+(\.\d+)?)"
                 use_match = re.search(pattern, line)
                 if use_match:
                     xyzmax_value = float(use_match.group(1))
@@ -375,6 +375,12 @@ class GCodeDispatch:
         sd = self.printer.lookup_object('virtual_sdcard', None)
         if sd is not None and sd.recovering:
             raise gcmd.error("Unknown recovery command: %s" % (cmd,))
+        # Some slicers emit T0 even on single-tool machines. A registered
+        # T0 macro always takes precedence over this default handler.
+        if (cmd == 'T0' and sd is not None and sd.is_cmd_from_sd()
+                and self.printer.lookup_object('extruder', None) is not None
+                and self.printer.lookup_object('extruder1', None) is None):
+            return
         # Unknown tool changes or foreign probing moves must not be ignored
         # while printing: the following moves may target the wrong tool/axis.
         if sd is not None and sd.is_cmd_from_sd() and (
@@ -457,11 +463,11 @@ class GCodeIO:
         self.is_processing_data = False
         self.is_fileinput = not not printer.get_start_args().get("debuginput")
         self.pipe_is_active = True
+        self.pending_output = bytearray()
         self.fd_handle = None
         if not self.is_fileinput:
             self.gcode.register_output_handler(self._respond_raw)
-            self.fd_handle = self.reactor.register_fd(self.fd,
-                                                      self._process_data)
+            self._register_pipe()
         self.partial_input = ""
         self.pending_commands = []
         self.bytes_read = 0
@@ -469,8 +475,12 @@ class GCodeIO:
     def _handle_ready(self):
         self.is_printer_ready = True
         if self.is_fileinput and self.fd_handle is None:
-            self.fd_handle = self.reactor.register_fd(self.fd,
-                                                      self._process_data)
+            self._register_pipe()
+    def _register_pipe(self):
+        self.fd_handle = self.reactor.register_fd(
+            self.fd, self._process_data, self._flush_output)
+        if self.pending_output:
+            self.reactor.set_fd_wake(self.fd_handle, True, True)
     def _dump_debug(self):
         out = []
         out.append("Dumping gcode input %d blocks" % (len(self.input_log),))
@@ -484,7 +494,7 @@ class GCodeIO:
         self._dump_debug()
         if self.is_fileinput:
             self.printer.request_exit('error_exit')
-    m112_r = re.compile('^(?:[nN][0-9]+)?\s*[mM]112(?:\s|$)')
+    m112_r = re.compile(r'^(?:[nN][0-9]+)?\s*[mM]112(?:\s|$)')
     def _process_data(self, eventtime):
         # Read input, separate by newline, and add to pending_commands
         try:
@@ -529,19 +539,40 @@ class GCodeIO:
             pending_commands = self.pending_commands
         self.is_processing_data = False
         if self.fd_handle is None:
-            self.fd_handle = self.reactor.register_fd(self.fd,
-                                                      self._process_data)
+            self._register_pipe()
     def _respond_raw(self, msg):
-        if self.pipe_is_active:
+        if not self.pipe_is_active:
+            return
+        data = (msg + "\n").encode()
+        if not self.pending_output:
             try:
-                os.write(self.fd, (msg+"\n").encode())
+                data = data[os.write(self.fd, data):]
             except BlockingIOError:
-                # A slow PTY reader must not block the realtime reactor.
-                logging.info("G-code response pipe full; waiting for next input")
+                pass
+            except OSError:
                 self.pipe_is_active = False
-            except os.error:
-                logging.exception("Write g-code response")
-                self.pipe_is_active = False
+                return
+            if not data:
+                return
+            if self.fd_handle is not None:
+                self.reactor.set_fd_wake(self.fd_handle, True, True)
+        # Bound memory if the PTY reader disappears without closing the fd.
+        if len(self.pending_output) + len(data) > 256 * 1024:
+            logging.warning("G-code response backlog exceeded 256 KiB")
+            self.pipe_is_active = False
+            return
+        self.pending_output.extend(data)
+    def _flush_output(self, eventtime):
+        try:
+            count = os.write(self.fd, self.pending_output)
+            del self.pending_output[:count]
+        except BlockingIOError:
+            return
+        except OSError:
+            self.pending_output.clear()
+            self.pipe_is_active = False
+        if not self.pending_output and self.fd_handle is not None:
+            self.reactor.set_fd_wake(self.fd_handle, True, False)
     def stats(self, eventtime):
         return False, "gcodein=%d" % (self.bytes_read,)
 
