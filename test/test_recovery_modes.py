@@ -1,0 +1,263 @@
+"""Exercise both checkpoint modes through real SD file dispatch and disk I/O."""
+import ast
+import configparser
+import os
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import test_power_recovery
+else:
+    import test_power_recovery
+
+
+class RecoveryModesTest(unittest.TestCase):
+    def setUp(self):
+        self.job = job = test_power_recovery.PowerRecoveryTest()
+        self.addCleanup(job.doCleanups)
+        job.setUp()
+        for heater in job.objects['heaters'].heaters.values():
+            heater.min_extrude_temp = 170.
+        job._macro('PRINT_START',
+                   'SAVE_VARIABLE VARIABLE=was_interrupted VALUE=True')
+        job._macro('PRINT_END',
+                   'SAVE_VARIABLE VARIABLE=was_interrupted VALUE=False')
+        self.records = []
+        job.dispatch.register_command('TEST_CAPTURE', self.capture)
+        job.dispatch.register_command('TEST_ADVANCE', self.advance)
+
+    def advance(self, cmd):
+        self.job.sd.reactor.monotonic.return_value += cmd.get_float('S')
+
+    def read_record(self):
+        # Read the persisted file independently of the running printer's cache.
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg.read(self.job.store.filename, encoding='utf-8')
+        if not cfg.has_section('Variables'):
+            return {}
+        return {key: ast.literal_eval(val) for key, val in cfg.items('Variables')}
+
+    def capture(self, cmd):
+        self.records.append(self.read_record())
+
+    def print_file(self, *lines, paused=False):
+        self.data = ('\n'.join(lines) + '\n').encode('utf-8')
+        self.job.file.write_bytes(self.data)
+        self.job.run_gcode(self.job.start)
+        self.run_worker('paused' if paused else 'complete')
+
+    def run_worker(self, expected):
+        sd = self.job.sd
+        sd.work_handler(sd.reactor.monotonic())
+        self.assertEqual(sd.print_stats.state, expected,
+                         sd.print_stats.error_message)
+
+    def assert_checkpoint(self, record, offset, x):
+        self.assertIs(record.get('was_interrupted'), True)
+        self.assertEqual(record.get('filename'), self.job.file.name)
+        self.assertEqual(record['byte'], offset)
+        self.assertEqual(record['resume_size'], len(self.data))
+        state = record.get('resume_state')
+        self.assertIsInstance(state, dict)
+        self.assertEqual(state['version'], 2)
+        self.assertEqual(state['filename'], self.job.file.name)
+        self.assertEqual(state['byte'], offset)
+        self.assertEqual(state['movement']['last_position'][0], x)
+        self.assertEqual(state['e1_temp'], 220)
+        self.assertEqual(record['e1_temp'], state['e1_temp'])
+        self.assertEqual(record['bed_temp'], state['bed_temp'])
+
+    def assert_cleared(self, record):
+        self.assertFalse(record.get('was_interrupted'))
+        self.assertNotIn('resume_state', record)
+        self.assertNotIn('byte', record)
+
+    def test_explicit_log_z_without_print_start(self):
+        # Split the command itself across the mode scanner's read boundary.
+        lines = ['G1 Z4', 'G1 X10 E1', 'TEST_CAPTURE',
+                 'TEST_ADVANCE S=31', 'G1 X11 E2', 'TEST_CAPTURE']
+        pad = 128 * 1024 - sum(len(line) + 1 for line in lines) - 6
+        self.print_file(*lines, ';' + 'x' * pad, '  log_z ; layer 1', 'TEST_CAPTURE',
+                        'TEST_ADVANCE S=31', 'G1 X12 E3', 'TEST_CAPTURE',
+                        'LOG_Z', 'TEST_CAPTURE')
+        first, second, logged, held, updated = self.records
+        for record in (first, second):
+            self.assertNotIn('resume_state', record)
+        self.assert_checkpoint(logged, self.data.index(b'  log_z'), 11)
+        self.assertEqual(logged['resume_state']['source'], 'LOG_Z')
+        self.assertEqual(held, logged)
+        self.assert_checkpoint(updated, self.data.index(b'LOG_Z'), 12)
+        self.assert_cleared(self.read_record())
+
+    def test_print_start_and_log_z_do_not_mix_modes(self):
+        self.print_file('PRINT_START', 'G1 Z4', 'G1 X10 E1', 'TEST_CAPTURE',
+                        'LOG_Z', 'TEST_CAPTURE', 'TEST_ADVANCE S=31',
+                        'G1 X11 E2', 'TEST_CAPTURE')
+        before, logged, held = self.records
+        self.assertNotIn('resume_state', before)
+        self.assert_checkpoint(logged, self.data.index(b'LOG_Z'), 10)
+        self.assertEqual(held, logged)
+
+    def test_automatic_first_extrusion_and_interval(self):
+        self.print_file('; LOG_Z', 'G1 Z4', 'G1 E2', 'G1 X8 E1', 'G1 Y9',
+                        'TEST_CAPTURE', 'G1 X10 E3 ; LOG_Z', 'TEST_CAPTURE',
+                        'TEST_ADVANCE S=29', 'G1 X11 E4', 'TEST_CAPTURE',
+                        'TEST_ADVANCE S=2', 'G1 X12 E5', 'TEST_CAPTURE')
+        travel, first, held, updated = self.records
+        self.assertNotIn('resume_state', travel)
+        offset = self.data.index(b'TEST_CAPTURE', self.data.index(b'G1 X10'))
+        self.assert_checkpoint(first, offset, 10)
+        self.assertEqual(first['resume_state']['source'], 'auto')
+        self.assertEqual(held, first)
+        self.assert_checkpoint(updated, self.data.rindex(b'TEST_CAPTURE'), 12)
+        self.assert_cleared(self.read_record())
+
+    def test_no_log_macro_and_cold_start(self):
+        job = self.job
+        job.dispatch.register_command('LOG_Z', None)
+        job.dispatch.register_command('SAVE_LOCATION', None)
+        heater = job.objects['heaters'].heaters['extruder']
+        heater.get_temp.return_value = (190., 100.)
+        def heat(cmd):
+            heater.get_temp.return_value = (220., 220.)
+        job.dispatch.register_command('TEST_HEAT', heat)
+        self.print_file('G1 Z4', 'G1 X8 E1', 'TEST_CAPTURE',
+                        'TEST_HEAT', 'TEST_ADVANCE S=2', 'G1 X10 E2',
+                        'TEST_CAPTURE')
+        self.assertNotIn('resume_state', self.records[0])
+        self.assert_checkpoint(self.records[1], self.data.rindex(b'TEST_CAPTURE'), 10)
+
+    def test_indirect_log_z_takes_over_after_commit(self):
+        self.job._macro('LAYER_CHANGE', 'LOG_Z')
+        self.print_file('G1 Z4', 'G1 X10 E1', 'TEST_CAPTURE',
+                        'G1 X11 E2', 'LAYER_CHANGE', 'TEST_CAPTURE',
+                        'TEST_ADVANCE S=31', 'G1 X12 E3', 'TEST_CAPTURE')
+        first, logged, held = self.records
+        self.assertEqual(first['resume_state']['source'], 'auto')
+        self.assertEqual(logged['resume_state']['source'], 'LOG_Z')
+        self.assert_checkpoint(logged, self.data.index(b'LAYER_CHANGE'), 11)
+        self.assertEqual(held, logged)
+
+    def test_failed_timer_log_keeps_automatic_saving(self):
+        def tick(cmd):
+            with patch.object(os, 'replace', side_effect=OSError('disk error')):
+                with self.assertRaises(test_power_recovery.CommandError):
+                    self.job.dispatch.run_script_from_command('LOG_Z')
+        self.job.dispatch.register_command('TEST_TIMER', tick)
+        with self.assertLogs(level='WARNING'):
+            self.print_file('G1 Z4', 'G1 X10 E1', 'TEST_CAPTURE',
+                            'G1 X11 E2', 'TEST_TIMER', 'TEST_ADVANCE S=31',
+                            'G1 X12 E3', 'TEST_CAPTURE')
+        self.assert_checkpoint(self.records[0], self.data.index(b'TEST_CAPTURE'), 10)
+        self.assert_checkpoint(self.records[1], self.data.rindex(b'TEST_CAPTURE'), 12)
+        self.assertEqual(self.records[1]['resume_state']['source'], 'auto')
+
+    def test_print_start_only_and_print_end(self):
+        self.print_file('PRINT_START', 'G1 Z4', 'M83', 'G1 X10 E1',
+                        'TEST_CAPTURE', 'PRINT_END', 'TEST_ADVANCE S=31',
+                        'G1 X11 E1', 'TEST_CAPTURE')
+        first, ended = self.records
+        self.assert_checkpoint(first, self.data.index(b'TEST_CAPTURE'), 10)
+        self.assert_cleared(ended)
+
+    def test_pause_resume_and_cancel(self):
+        self.print_file('G1 Z4', 'G1 X10 E1', 'M25', 'TEST_ADVANCE S=31',
+                        'G1 X12 E2', 'M25', 'G1 X13 E3', paused=True)
+        self.assert_checkpoint(self.read_record(), self.data.index(b'M25'), 10)
+        self.job.run_gcode('M24')
+        self.run_worker('paused')
+        self.assert_checkpoint(self.read_record(), self.data.rindex(b'M25'), 12)
+        self.job.sd.do_cancel()
+        self.assertEqual(self.job.sd.print_stats.state, 'cancelled')
+        self.assert_cleared(self.read_record())
+
+    def test_late_log_z_preserves_paused_checkpoint(self):
+        self.print_file('G1 Z4', 'G1 X10 E1', 'LOG_Z', 'G1 X11 E2', 'M25',
+                        'G1 X12 E3', 'LOG_Z', 'TEST_CAPTURE', paused=True)
+        saved = self.read_record()
+        self.assert_checkpoint(saved, self.data.index(b'LOG_Z'), 10)
+        self.job.run_gcode('LOG_Z')
+        self.assertEqual(self.read_record(), saved)
+        self.job.run_gcode('M24')
+        self.run_worker('complete')
+        self.assert_checkpoint(self.records[0], self.data.rindex(b'LOG_Z'), 12)
+        self.assert_cleared(self.read_record())
+
+    def test_failed_write_preserves_record_and_print_retries(self):
+        real_replace = os.replace
+
+        def fail_second_write(src, dst):
+            if replace.call_count == 2:
+                raise OSError('simulated disk write failure')
+            real_replace(src, dst)
+
+        with patch.object(os, 'replace', side_effect=fail_second_write) as replace:
+            with self.assertLogs(level='WARNING'):
+                self.print_file('G1 Z4', 'G1 X10 E1', 'TEST_CAPTURE',
+                                'TEST_ADVANCE S=31', 'G1 X11 E2', 'TEST_CAPTURE',
+                                'TEST_ADVANCE S=31', 'G1 X12 E3', 'TEST_CAPTURE')
+        first, failed, retried = self.records
+        self.assert_checkpoint(first, self.data.index(b'TEST_CAPTURE'), 10)
+        self.assertEqual(failed, first)
+        self.assert_checkpoint(retried, self.data.rindex(b'TEST_CAPTURE'), 12)
+        self.assert_cleared(self.read_record())
+
+    def test_automatic_checkpoint_can_resume_after_restart(self):
+        self.print_file('G1 Z4', 'G1 X10 E1', 'TEST_ADVANCE S=31',
+                        'M25', 'G1 X12 E2', 'TEST_CAPTURE', paused=True)
+        job = self.job
+        # Stop the worker without normal job cleanup and reload the actual INI.
+        job._close()
+        job.sd.checkpoint_mode = 'off'
+        job.sd.print_stats.reset()
+        job.store.loadVariables()
+        job.pos[:] = [0.] * 4
+        job.move.reset_last_position()
+        job.run_gcode(job.recover)
+        self.assertEqual(job.sd.checkpoint_mode, 'auto')
+        self.assertEqual(job.sd.file_position, self.data.index(b'TEST_ADVANCE'))
+        self.assertEqual(job.pos, [10., 0., 4., 0.])
+        self.run_worker('paused')
+        job.run_gcode('M24')
+        self.run_worker('complete')
+        self.assertEqual(job.pos, [12., 0., 4., 1.])
+        self.assert_checkpoint(self.records[0], self.data.index(b'TEST_CAPTURE'), 12)
+        self.assert_cleared(self.read_record())
+
+    def test_old_v2_checkpoint_keeps_log_z_after_restart(self):
+        self.print_file('G1 Z4', 'G1 X10 E1', 'LOG_Z', 'M25',
+                        'TEST_ADVANCE S=31', 'G1 X12 E2', 'TEST_CAPTURE',
+                        'LOG_Z', 'TEST_CAPTURE', paused=True)
+        job = self.job
+        job._close()
+        job.sd.checkpoint_mode = 'off'
+        job.sd.print_stats.reset()
+        # Deployed V2 records written before mode selection have no source.
+        old = self.read_record()['resume_state']
+        del old['source']
+        job.store._save({'resume_state': old})
+        job.store.loadVariables()
+        job.pos[:] = [0.] * 4
+        job.move.reset_last_position()
+        job.run_gcode(job.recover)
+        self.assertEqual(job.sd.checkpoint_mode, 'LOG_Z')
+        self.run_worker('paused')
+        job.run_gcode('M24')
+        self.run_worker('complete')
+        self.assert_checkpoint(self.records[0], self.data.index(b'LOG_Z'), 10)
+        self.assert_checkpoint(self.records[1], self.data.rindex(b'LOG_Z'), 12)
+        self.assert_cleared(self.read_record())
+
+    def test_unhomed_or_cold_or_insufficient_clearance(self):
+        heater = self.job.objects['heaters'].heaters['extruder']
+        for axes, target, z in [('xy', 220, 4), ('xyz', 0, 4), ('xyz', 220, 199)]:
+            with self.subTest(axes=axes, target=target, z=z):
+                self.job.status['homed_axes'] = axes
+                heater.get_temp.return_value = (20., target)
+                self.print_file('G92 E0', 'G1 X0 Z%d' % z, 'G1 X10 E1',
+                                'TEST_CAPTURE')
+                self.assertNotIn('resume_state', self.records[-1])
+
+
+if __name__ == '__main__':
+    unittest.main()
