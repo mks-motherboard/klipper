@@ -54,6 +54,7 @@ class PowerRecoveryTest(unittest.TestCase):
         objs['print_stats'] = PrintStats(cfg)
         self.store = objs['save_variables'] = SaveVariables(cfg)
         self.sd = objs['virtual_sdcard'] = VirtualSD(cfg)
+        self.expected_z = 4.
         self.addCleanup(self._close)
         self._macro('RESUME_INTERRUPTED', """
             {% set z_height = printer.save_variables.variables.power_resume_z|float %}
@@ -91,7 +92,8 @@ class PowerRecoveryTest(unittest.TestCase):
 
     def _home_xy(self, cmd):
         self.assertTrue(self.sd.get_status(0.)['recovering'])
-        self.assertEqual(self.pos[2], 6.)
+        self.assertEqual(self.sd.get_status(0.)['recovery_stage'], 'home')
+        self.assertEqual(self.pos[2], self.expected_z + 2.)
         self.pos[:2] = [0., 0.]
         self.move.reset_last_position()
 

@@ -113,6 +113,7 @@ class VirtualSD:
             'progress': self.progress(),
             'is_active': self.is_active(),
             'recovering': self.recovering,
+            'recovery_stage': self.recovery_stage if self.recovering else None,
             'recovery_version': RECOVERY_VERSION,
             'update_locked': self.gcode.is_update_locked(),
             'file_position': self.file_position,
@@ -402,6 +403,7 @@ class VirtualSD:
             raise gcmd.error("Unsupported Z recovery macro")
         path = os.path.join(self.sdcard_dirname, name)
         self.recovery_cancelled = False
+        self.recovery_stage = 'prepare'
         self.recovering = True
         f = None
         restoring = False
@@ -429,6 +431,7 @@ class VirtualSD:
             if (status['extruder'] != state['extruder']
                     or self._print_mode(now) != state['print_mode']):
                 raise gcmd.error("Recovery tool or carriage mode mismatch")
+            self.recovery_stage = 'position'
             self.print_stats.gcode_move.restore_recovery_state(state['movement'])
             toolhead.wait_moves()
             if self.recovery_cancelled or self.printer.is_shutdown():

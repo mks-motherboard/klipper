@@ -209,7 +209,16 @@ class GCodeMacro:
             if commands[0] != ('SET_KINEMATIC_POSITION Z=%s' % z).upper():
                 raise gcmd.error("Unsupported direct Z recovery sequence")
             lines[1:1] = ["G91", "G1 Z2 F300", "G90"]
-        self.gcode.run_script_from_command('\n'.join(lines))
+        sd = self.printer.lookup_object('virtual_sdcard')
+        for line in lines:
+            cmd = line.split()[0].upper()
+            if cmd in ('M109', 'M190', 'TEMPERATURE_WAIT'):
+                sd.recovery_stage = 'heat'
+            elif cmd in ('G28', 'ZMAX_PROBE_CALIBRATE'):
+                sd.recovery_stage = 'home'
+            else:
+                sd.recovery_stage = 'prepare'
+            self.gcode.run_script_from_command(line)
     def cmd(self, gcmd):
         if self.in_script:
             raise gcmd.error("Macro %s called recursively" % (self.alias,))
