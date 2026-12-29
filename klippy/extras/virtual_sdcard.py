@@ -347,6 +347,16 @@ class VirtualSD:
         self.next_file_position = pos
     def is_cmd_from_sd(self):
         return self.cmd_from_sd
+    def _stop_error_heaters(self):
+        # A fatal SD error closes the active file; unlike a pause, it is not
+        # safe to leave heaters at the failed print's target temperatures.
+        heaters = self.printer.lookup_object('heaters', None)
+        if heaters is not None:
+            try:
+                heaters.turn_off_all_heaters()
+            except Exception:
+                logging.exception("Unable to turn off heaters after SD error")
+                self.printer.invoke_shutdown("Unable to turn off heaters after SD error")
     # Background work timer
     def work_handler(self, eventtime):
         logging.info("Starting SD card print (position %d)", self.file_position)
@@ -355,6 +365,7 @@ class VirtualSD:
             self.current_file.seek(self.file_position)
         except:
             logging.exception("virtual_sdcard seek")
+            self._stop_error_heaters()
             self.current_file.close()
             self.current_file = None
             self.print_stats.note_start()
@@ -433,6 +444,7 @@ class VirtualSD:
         self.work_timer = None
         self.cmd_from_sd = False
         if error_message is not None:
+            self._stop_error_heaters()
             if self.current_file is not None:
                 self.current_file.close()
                 self.current_file = None
