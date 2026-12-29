@@ -33,10 +33,18 @@ class PauseResume:
     def handle_connect(self):
         self.v_sd = self.printer.lookup_object('virtual_sdcard', None)
     def _handle_cancel_request(self, web_request):
+        # The recovery macro owns the G-code mutex during heating/homing.
+        if self.v_sd is not None and self.v_sd.recovering:
+            self.v_sd.recovery_cancelled = True
+            return
         self.gcode.run_script("CANCEL_PRINT")
     def _handle_pause_request(self, web_request):
+        if self.v_sd is not None and self.v_sd.recovering:
+            raise self.printer.command_error("Power recovery in progress")
         self.gcode.run_script("PAUSE")
     def _handle_resume_request(self, web_request):
+        if self.v_sd is not None and self.v_sd.recovering:
+            raise self.printer.command_error("Power recovery in progress")
         self.gcode.run_script("RESUME")
     def get_status(self, eventtime):
         return {
@@ -87,10 +95,10 @@ class PauseResume:
     cmd_CLEAR_PAUSE_help = (
         "Clears the current paused state without resuming the print")
     def cmd_CLEAR_PAUSE(self, gcmd):
-        self.is_paused = self.pause_command_sent = False
+        self.sd_paused = self.is_paused = self.pause_command_sent = False
     cmd_CANCEL_PRINT_help = ("Cancel the current print")
     def cmd_CANCEL_PRINT(self, gcmd):
-        if self.is_sd_active() or self.sd_paused:
+        if self.v_sd is not None and self.v_sd.current_file is not None:
             self.v_sd.do_cancel()
         else:
             gcmd.respond_info("action:cancel")

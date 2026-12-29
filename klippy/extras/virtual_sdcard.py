@@ -3,7 +3,7 @@
 # Copyright (C) 2018  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import os, logging, io
+import os, logging, io, math
 
 VALID_GCODE_EXTS = ['gcode', 'g', 'gco']
 
@@ -24,7 +24,7 @@ class VirtualSD:
         self.must_pause_work = self.cmd_from_sd = False
         self.next_file_position = 0
         self.work_timer = None
-        self.allow_interrupt = False
+        self.recovering = self.recovery_cancelled = False
         # Error handling
         gcode_macro = self.printer.load_object(config, 'gcode_macro')
         self.gcode = self.printer.lookup_object('gcode')
@@ -44,8 +44,8 @@ class VirtualSD:
             "SDCARD_PRINT_FILE", self.cmd_SDCARD_PRINT_FILE,
             desc=self.cmd_SDCARD_PRINT_FILE_help)
         self.gcode.register_command(
-            "ALLOW_INTERRUPT", self.cmd_ALLOW_INTERRUPT,
-            desc=self.cmd_ALLOW_INTERRUPT_help)
+            "SDCARD_RECOVER_FILE", self.cmd_SDCARD_RECOVER_FILE,
+            desc="Restore the saved job before starting the SD worker")
     def handle_shutdown(self):
         if self.work_timer is not None:
             self.must_pause_work = True
@@ -113,45 +113,161 @@ class VirtualSD:
             self.must_pause_work = True
             while self.work_timer is not None and not self.cmd_from_sd:
                 self.reactor.pause(self.reactor.monotonic() + .001)
+    def _update_log_timer(self, duration):
+        if self.printer.lookup_object('delayed_gcode AUTO_LOG_Z', None):
+            self.gcode.run_script_from_command(
+                "UPDATE_DELAYED_GCODE ID=AUTO_LOG_Z DURATION=%d" % duration)
     def do_resume(self):
-        if self.work_timer is not None:
+        if self.recovering or self.work_timer is not None:
             raise self.gcode.error("SD busy")
+        if self.current_file is None:
+            raise self.gcode.error("No SD file selected")
+        if self.file_position and self.save_variables.allVariables.get(
+                'was_interrupted') is True:
+            self._update_log_timer(30)
         self.must_pause_work = False
         self.work_timer = self.reactor.register_timer(
             self.work_handler, self.reactor.NOW)
     def do_cancel(self):
         if self.current_file is not None:
             self.do_pause()
+            if self.current_file is None:
+                return
             self.current_file.close()
             self.current_file = None
             self.print_stats.note_cancel()
-        self.file_position = self.file_size = 0
-        # self.gcode.run_script_from_command("CLEAR_LOCATION")
+            self.save_variables.finish_job()
+            self._update_log_timer(0)
+        self.file_position = self.next_file_position = self.file_size = 0
     # G-Code commands
     def cmd_error(self, gcmd):
         raise gcmd.error("SD write not supported")
     def _reset_file(self):
         if self.current_file is not None:
             self.do_pause()
-            self.current_file.close()
-            self.current_file = None
-        self.file_position = self.file_size = 0
+            if self.current_file is not None:
+                self.current_file.close()
+                self.current_file = None
+        self.file_position = self.next_file_position = self.file_size = 0
         self.print_stats.reset()
         self.printer.send_event("virtual_sdcard:reset_file")
-    cmd_ALLOW_INTERRUPT_help = "allow interrupt "
-    def cmd_ALLOW_INTERRUPT(self, gcmd):
-        self.allow_interrupt = True
+    def _check_checkpoint(self, gcmd, f, saved):
+        pos = saved.get('byte')
+        size = os.fstat(f.fileno()).st_size
+        if (type(pos) is not int or not 0 < pos < size
+                or ('resume_mtime_ns' in saved and saved['resume_mtime_ns']
+                    != os.fstat(f.fileno()).st_mtime_ns)
+                or saved.get('resume_size', size) != size):
+            raise gcmd.error("Invalid recovery offset or changed file")
+        f.buffer.seek(pos - 1)
+        if f.buffer.read(1) != b'\n':
+            raise gcmd.error("Recovery offset is not a line boundary")
+        f.seek(pos)
+        if not f.readline():
+            raise gcmd.error("Missing recovery G-code")
+        f.seek(pos)
+        return size
+    def cmd_SDCARD_RECOVER_FILE(self, gcmd):
+        if (self.recovering or self.is_active() or self.current_file is not None
+                or self.save_variables.pending is not None):
+            raise gcmd.error("SD busy")
+        pause = self.printer.lookup_object('pause_resume', None)
+        if pause and (pause.is_paused or pause.pause_command_sent):
+            raise gcmd.error("Resume or cancel the paused job first")
+        store = self.save_variables
+        saved = store.allVariables
+        name = saved.get('filename')
+        if (not store.was_interrupted or not isinstance(name, str)
+                or not name or name.encode('utf8').hex() != gcmd.get('FILEHEX')
+                or os.path.isabs(name) or '..' in name.split('/')
+                or name.rsplit('.', 1)[-1] not in VALID_GCODE_EXTS):
+            raise gcmd.error("Missing or mismatched recovery file")
+        macro = self.printer.lookup_object('gcode_macro RESUME_INTERRUPTED', None)
+        if macro is None or 'RESUME_INTERRUPTED' not in self.gcode.gcode_handlers:
+            raise gcmd.error("Missing RESUME_INTERRUPTED")
+        keys = ['power_resume_z', 'e1_temp', 'bed_temp']
+        if macro.dual_temperature:
+            keys.append('e2_temp')
+        for key in keys:
+            value = saved.get(key)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise gcmd.error("Invalid recovery value: " + key)
+        toolhead = self.printer.lookup_object('toolhead')
+        status = toolhead.get_status(self.reactor.monotonic())
+        if not (status['axis_minimum'][2] <= saved['power_resume_z']
+                <= status['axis_maximum'][2]):
+            raise gcmd.error("Recovery Z outside axis limits")
+        probe = self.printer.lookup_object('probe', None)
+        if macro.requires_zmax:
+            if (not probe or not probe.zmax_pin
+                    or 'ZMAX_PROBE_CALIBRATE' not in self.gcode.gcode_handlers):
+                raise gcmd.error("Missing Z MAX probe")
+            if probe.query_zmax():
+                raise gcmd.error("Z MAX already triggered: check QUERY_ZMAX_PROBE")
+        elif not macro.direct_z:
+            raise gcmd.error("Unsupported Z recovery macro")
+        path = os.path.join(self.sdcard_dirname, name)
+        self.recovery_cancelled = False
+        self.recovering = True
+        f = None
+        restoring = False
+        try:
+            if not os.path.isfile(path):
+                raise gcmd.error("Recovery file not found")
+            f = io.open(path, 'r', encoding='utf8', newline='')
+            size = self._check_checkpoint(gcmd, f, saved)
+            before = probe.zmax_count if macro.requires_zmax else None
+            modified = os.fstat(f.fileno()).st_mtime_ns
+            restoring = True
+            # Tool changes in the macro must not overwrite the checkpoint.
+            with store.transaction(discard=True):
+                self.gcode.run_script_from_command("G90\nRESUME_INTERRUPTED")
+                toolhead.wait_moves()
+            axes = toolhead.get_status(self.reactor.monotonic())['homed_axes']
+            if self.recovery_cancelled:
+                raise gcmd.error("Power recovery cancelled")
+            if (self.printer.is_shutdown()
+                    or (macro.requires_zmax and probe.zmax_count == before)
+                    or not set('xyz').issubset(axes)):
+                raise gcmd.error("Recovery incomplete: check Z MAX and homing")
+            if (not os.path.samestat(os.fstat(f.fileno()), os.stat(path))
+                    or os.fstat(f.fileno()).st_mtime_ns != modified
+                    or self._check_checkpoint(gcmd, f, saved) != size):
+                raise gcmd.error("Recovery file changed")
+            logging.info('Recovery complete: %s at byte %d', name, saved['byte'])
+            self.print_stats.set_current_file(name)
+            self.current_file = f
+            self.file_size = size
+            self.file_position = self.next_file_position = saved['byte']
+            self.recovering = False
+            self.do_resume()
+            f = None
+        except (OSError, UnicodeError) as e:
+            raise gcmd.error("Recovery file error: %s" % (e,))
+        finally:
+            self.recovering = False
+            if f is not None:
+                if restoring:
+                    self.printer.lookup_object('heaters').turn_off_all_heaters()
+                if self.current_file is f:
+                    self.current_file = None
+                    self.file_position = self.next_file_position = self.file_size = 0
+                    self.print_stats.reset()
+                f.close()
     cmd_SDCARD_RESET_FILE_help = "Clears a loaded SD File. Stops the print "\
         "if necessary"
     def cmd_SDCARD_RESET_FILE(self, gcmd):
-        if self.cmd_from_sd:
-            raise gcmd.error(
-                "SDCARD_RESET_FILE cannot be run from the sdcard")
+        if self.recovering or self.cmd_from_sd:
+            raise gcmd.error("Cannot reset SD during recovery or from the SD file")
         self._reset_file()
+        pause = self.printer.lookup_object('pause_resume', None)
+        if pause and pause.sd_paused:
+            pause.cmd_CLEAR_PAUSE(gcmd)
     cmd_SDCARD_PRINT_FILE_help = "Loads a SD file and starts the print.  May "\
         "include files in subdirectories."
     def cmd_SDCARD_PRINT_FILE(self, gcmd):
-        if self.work_timer is not None:
+        if (self.recovering or self.work_timer is not None
+                or self.print_stats.state == 'paused'):
             raise gcmd.error("SD busy")
         self._reset_file()
         filename = gcmd.get("FILENAME")
@@ -171,7 +287,8 @@ class VirtualSD:
         gcmd.respond_raw("SD card ok")
     def cmd_M23(self, gcmd):
         # Select SD file
-        if self.work_timer is not None:
+        if (self.recovering or self.work_timer is not None
+                or self.print_stats.state == 'paused'):
             raise gcmd.error("SD busy")
         self._reset_file()
         filename = gcmd.get_raw_command_parameters().strip()
@@ -200,7 +317,11 @@ class VirtualSD:
         self.file_position = 0
         self.file_size = fsize
         self.print_stats.set_current_file(filename)
-        self.gcode.run_script_from_command("SAVE_LOCATION")
+        try:
+            self.gcode.run_script_from_command("SAVE_LOCATION")
+        except self.gcode.error:
+            self._reset_file()
+            raise
     def cmd_M24(self, gcmd):
         # Start/resume SD print
         self.do_resume()
@@ -209,7 +330,7 @@ class VirtualSD:
         self.do_pause()
     def cmd_M26(self, gcmd):
         # Set SD position
-        if self.work_timer is not None:
+        if self.recovering or self.work_timer is not None:
             raise gcmd.error("SD busy")
         pos = gcmd.get_int('S', minval=0)
         self.file_position = pos
@@ -230,26 +351,14 @@ class VirtualSD:
     def work_handler(self, eventtime):
         logging.info("Starting SD card print (position %d)", self.file_position)
         self.reactor.unregister_timer(self.work_timer)
-        if self.save_variables.was_interrupted and self.allow_interrupt:
-            self.file_position = self.save_variables.allVariables['byte']
-            self.current_file.seek(self.file_position)
-            self.save_variables.was_interrupted = False
-            self.allow_interrupt = False
-            for i in range(10):
-                try:
-                    ack = True
-                    data = self.current_file.read(10)
-                except:
-                    ack = False
-                    logging.exception("virtual_sdcard read")
-                    self.file_position = self.file_position + 10
-                    self.current_file.seek(self.file_position)
-                if ack:
-                    break
         try:
             self.current_file.seek(self.file_position)
         except:
             logging.exception("virtual_sdcard seek")
+            self.current_file.close()
+            self.current_file = None
+            self.print_stats.note_start()
+            self.print_stats.note_error("SD seek failed")
             self.work_timer = None
             return self.reactor.NEVER
         self.print_stats.note_start()
@@ -264,11 +373,18 @@ class VirtualSD:
                     data = self.current_file.read(8192)
                 except:
                     logging.exception("virtual_sdcard read")
+                    error_message = "SD read failed"
                     break
+                if not data and partial_input:
+                    # Execute a final PRINT_END even without a trailing LF.
+                    lines = [partial_input]
+                    partial_input = ""
+                    continue
                 if not data:
                     # End of file
                     self.current_file.close()
                     self.current_file = None
+                    self.save_variables.finish_job()
                     logging.info("Finished SD card print")
                     self.gcode.respond_raw("Done printing file")
                     break
@@ -285,7 +401,8 @@ class VirtualSD:
             # Dispatch command
             self.cmd_from_sd = True
             line = lines.pop()
-            next_file_position = self.file_position + len(line) + 1
+            next_file_position = min(
+                self.file_size, self.file_position + len(line.encode('utf8')) + 1)
             self.next_file_position = next_file_position
             try:
                 self.gcode.run_script(line)
@@ -298,6 +415,7 @@ class VirtualSD:
                 break
             except:
                 logging.exception("virtual_sdcard dispatch")
+                error_message = "SD command failed"
                 break
             self.cmd_from_sd = False
             self.file_position = self.next_file_position
@@ -305,16 +423,19 @@ class VirtualSD:
             if self.next_file_position != next_file_position:
                 try:
                     self.current_file.seek(self.file_position)
-                except:
+                except Exception:
                     logging.exception("virtual_sdcard seek")
-                    self.work_timer = None
-                    return self.reactor.NEVER
+                    error_message = "SD seek failed"
+                    break
                 lines = []
                 partial_input = ""
         logging.info("Exiting SD card print (position %d)", self.file_position)
         self.work_timer = None
         self.cmd_from_sd = False
         if error_message is not None:
+            if self.current_file is not None:
+                self.current_file.close()
+                self.current_file = None
             self.print_stats.note_error(error_message)
         elif self.current_file is not None:
             self.print_stats.note_pause()

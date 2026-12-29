@@ -173,7 +173,10 @@ class GCodeDispatch:
     # Parse input into commands
     args_r = re.compile('([A-Z_]+|[A-Z*/])')
     def _process_commands(self, commands, need_ack=True):
+        sd = None if need_ack else self.printer.lookup_object('virtual_sdcard', None)
         for line in commands:
+            if sd and sd.recovering and sd.recovery_cancelled:
+                raise self.error("Power recovery cancelled")
             # Ignore comments and leading/trailing spaces
             line = origline = line.strip()
             cpos = line.find(';')
@@ -325,6 +328,9 @@ class GCodeDispatch:
                 not gcmd.get_float('S', 1.) or self.is_fileinput)):
             # Don't warn about requests to turn off fan when fan not present
             return
+        sd = self.printer.lookup_object('virtual_sdcard', None)
+        if sd is not None and sd.recovering:
+            raise gcmd.error("Unknown recovery command: %s" % (cmd,))
         gcmd.respond_info('Unknown command:"%s"' % (cmd,))
     def _cmd_mux(self, command, gcmd):
         key, values = self.mux_commands[command]

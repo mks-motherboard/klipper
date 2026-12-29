@@ -122,6 +122,14 @@ class GCodeMacro:
         self.printer = printer = config.get_printer()
         gcode_macro = printer.load_object(config, 'gcode_macro')
         self.template = gcode_macro.load_template(config, 'gcode')
+        if self.alias == 'RESUME_INTERRUPTED':
+            script = '\n'.join(
+                ' '.join(line.split('#')[0].split(';')[0].upper().split())
+                for line in config.get('gcode').splitlines())
+            self.requires_zmax = 'ZMAX_PROBE_CALIBRATE' in script
+            self.direct_z = ('SET_KINEMATIC_POSITION Z={Z_HEIGHT}' in script
+                             and 'G28 X Y' in script)
+            self.dual_temperature = 'E2_TEMP' in script
         self.gcode = printer.lookup_object('gcode')
         self.rename_existing = config.get("rename_existing", None)
         self.cmd_desc = config.get("description", "G-Code macro")
@@ -186,7 +194,14 @@ class GCodeMacro:
         kwparams['rawparams'] = gcmd.get_raw_command_parameters()
         self.in_script = True
         try:
-            self.template.run_gcode_from_command(kwparams)
+            store = None
+            if self.alias in ('LOG_Z', 'PRINT_START', 'SAVE_LOCATION'):
+                store = self.printer.lookup_object('save_variables', None)
+            if store is None:
+                self.template.run_gcode_from_command(kwparams)
+            else:
+                with store.transaction():
+                    self.template.run_gcode_from_command(kwparams)
         finally:
             self.in_script = False
 

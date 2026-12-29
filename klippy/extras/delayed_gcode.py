@@ -31,7 +31,12 @@ class DelayedGcode:
     def _gcode_timer_event(self, eventtime):
         self.inside_timer = True
         try:
-            self.gcode.run_script(self.timer_gcode.render())
+            if self.name == 'AUTO_LOG_Z':
+                # Recheck is_active after a concurrent PAUSE/CANCEL completes.
+                with self.gcode.get_mutex():
+                    self.gcode.run_script_from_command(self.timer_gcode.render())
+            else:
+                self.gcode.run_script(self.timer_gcode.render())
         except Exception:
             logging.exception("Script running error")
         nextwake = self.reactor.NEVER
