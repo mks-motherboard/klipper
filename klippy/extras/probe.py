@@ -21,6 +21,8 @@ class PrinterProbe:
         self.name = config.get_name()
         self.mcu_probe = mcu_probe
         self.zmax_mcu_probe = zmax_mcu_probe
+        self.zmax_count = 0
+        self.zmax_pin = config.get('zmax_pin', None)
         self.speed = config.getfloat('speed', 5.0, above=0.)
         self.lift_speed = config.getfloat('lift_speed', self.speed, above=0.)
         self.x_offset = config.getfloat('x_offset', 0.)
@@ -77,6 +79,9 @@ class PrinterProbe:
                                     desc=self.cmd_QUERY_PROBE_help)
         self.gcode.register_command('PROBE_CALIBRATE', self.cmd_PROBE_CALIBRATE,
                                     desc=self.cmd_PROBE_CALIBRATE_help)
+        self.gcode.register_command(
+            'QUERY_ZMAX_PROBE', self.cmd_QUERY_ZMAX_PROBE,
+            desc="Read the independent Z MAX limit switch")
         self.gcode.register_command('ZMAX_PROBE_CALIBRATE', self.cmd_ZMAX_PROBE_CALIBRATE,
                                     desc=self.cmd_ZMAX_PROBE_CALIBRATE_help)
         self.gcode.register_command('PROBE_ACCURACY', self.cmd_PROBE_ACCURACY,
@@ -157,7 +162,19 @@ class PrinterProbe:
         self.gcode.respond_info("probe at %.3f,%.3f is z=%.6f"
                                 % (epos[0], epos[1], epos[2]))
         return epos[:3]
+    def query_zmax(self):
+        if not self.zmax_pin:
+            raise self.printer.command_error("Z MAX zmax_pin not configured")
+        toolhead = self.printer.lookup_object('toolhead')
+        return self.zmax_mcu_probe.query_endstop(toolhead.get_last_move_time())
+    def cmd_QUERY_ZMAX_PROBE(self, gcmd):
+        state = "TRIGGERED" if self.query_zmax() else "open"
+        gcmd.respond_info("Z MAX (%s): %s" % (self.zmax_pin, state))
     def _zmax_probe(self, speed):
+        if self.query_zmax():
+            raise self.printer.command_error(
+                "Z MAX (%s) already triggered. Check QUERY_ZMAX_PROBE"
+                % (self.zmax_pin,))
         toolhead = self.printer.lookup_object('toolhead')
         curtime = self.printer.get_reactor().monotonic()
         if 'z' not in toolhead.get_status(curtime)['homed_axes']:
@@ -330,6 +347,7 @@ class PrinterProbe:
                                              self.sample_retract_dist, above=0.)
         positions = []
         pos = self._zmax_probe(speed)
+        self.zmax_count += 1
         positions.append(pos)
         # self._move([pos[2] - sample_retract_dist], lift_speed)
         # pos = self._zmax_probe(speed)
