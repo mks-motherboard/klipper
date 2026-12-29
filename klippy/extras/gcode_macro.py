@@ -213,10 +213,16 @@ class GCodeMacro:
     def cmd(self, gcmd):
         if self.in_script:
             raise gcmd.error("Macro %s called recursively" % (self.alias,))
-        if self.alias == 'RESUME_INTERRUPTED':
+        sd = None
+        if self.alias in ('LOG_Z', 'PRINT_END', 'RESUME_INTERRUPTED'):
             sd = self.printer.lookup_object('virtual_sdcard', None)
-            if sd is None or not sd.recovering:
-                raise gcmd.error("Use SDCARD_RECOVER_FILE for power recovery")
+        if self.alias == 'RESUME_INTERRUPTED' and (sd is None or not sd.recovering):
+            raise gcmd.error("Use SDCARD_RECOVER_FILE for power recovery")
+        if self.alias == 'PRINT_END' and sd is not None:
+            sd.checkpoint_mode = 'off'
+        if self.alias == 'LOG_Z' and sd is not None and not sd.can_checkpoint():
+            # A late timer must not overwrite a paused or finished job.
+            return
         kwparams = dict(self.variables)
         kwparams.update(self.template.create_template_context())
         kwparams['params'] = gcmd.get_command_parameters()
@@ -233,6 +239,12 @@ class GCodeMacro:
             else:
                 with store.transaction():
                     self.template.run_gcode_from_command(kwparams)
+                    if (self.alias == 'LOG_Z' and sd is not None
+                            and store.pending.get('byte') == sd.file_position
+                            and sd.can_checkpoint()):
+                        # Some slicers emit LOG_Z without PRINT_START. Arm the
+                        # same transaction, never run a user's start macro here.
+                        store.pending['was_interrupted'] = True
         finally:
             self.in_script = False
 
