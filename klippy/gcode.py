@@ -99,6 +99,7 @@ class GCodeDispatch:
         # Command handling
         self.is_printer_ready = False
         self.mutex = printer.get_reactor().mutex()
+        self.update_owner = None
         self.output_callbacks = []
         self.base_gcode_handlers = self.gcode_handlers = {}
         self.ready_gcode_handlers = {}
@@ -111,6 +112,43 @@ class GCodeDispatch:
             func = getattr(self, 'cmd_' + cmd)
             desc = getattr(self, 'cmd_' + cmd + '_help', None)
             self.register_command(cmd, func, True, desc)
+        self.register_command('MKS_CHECK_CALIBRATION',
+                              self.cmd_MKS_CHECK_CALIBRATION)
+    def is_update_locked(self):
+        # The lock belongs to the Klippy socket, not a persistent variable.
+        # A stopped or restarted Moonraker cannot leave a printer locked.
+        if self.update_owner is not None and self.update_owner.is_closed():
+            self.update_owner = None
+        return self.update_owner is not None
+    def _manual_probe_active(self):
+        probe = self.printer.lookup_object('manual_probe', None)
+        return (probe is not None and probe.get_status(
+            self.printer.get_reactor().monotonic())['is_active'])
+    def _check_idle(self):
+        sd = self.printer.lookup_object('virtual_sdcard', None)
+        stats = self.printer.lookup_object('print_stats', None)
+        pause = self.printer.lookup_object('pause_resume', None)
+        if ((sd and (sd.is_active() or sd.recovering))
+                or (stats and stats.state in ('printing', 'paused'))
+                or (pause and (pause.is_paused or pause.pause_command_sent))
+                or self._manual_probe_active()):
+            raise self.error("Print, recovery or calibration in progress")
+    def set_update_lock(self, client, acquire):
+        if self.is_update_locked() and self.update_owner is not client:
+            raise self.error("Another update is in progress")
+        if acquire:
+            # The reactor executes the check and assignment without yielding.
+            if self.mutex.test() or not self.is_printer_ready:
+                raise self.error("Printer busy or not ready")
+            self._check_idle()
+            self.update_owner = client
+        else:
+            self.update_owner = None
+    def cmd_MKS_CHECK_CALIBRATION(self, gcmd):
+        # First command of the same mutex-protected script as homing/probing.
+        if self.is_update_locked():
+            raise gcmd.error("Software update in progress")
+        self._check_idle()
     def is_traditional_gcode(self, cmd):
         # A "traditional" g-code command is a letter and followed by a number
         try:
@@ -234,6 +272,12 @@ class GCodeDispatch:
             # Invoke handler for command
             handler = self.gcode_handlers.get(cmd, self.cmd_default)
             try:
+                if cmd in ('SDCARD_PRINT_FILE', 'SDCARD_RECOVER_FILE',
+                           'M24', 'RESUME', 'PRINT_START'):
+                    if self.is_update_locked():
+                        raise gcmd.error("Software update in progress")
+                    if self._manual_probe_active():
+                        raise gcmd.error("Manual calibration in progress")
                 handler(gcmd)
             except self.error as e:
                 self._respond_error(str(e))

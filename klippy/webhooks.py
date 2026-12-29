@@ -430,6 +430,7 @@ class GCodeHelper:
         wh = printer.lookup_object('webhooks')
         wh.register_endpoint("gcode/help", self._handle_help)
         wh.register_endpoint("gcode/script", self._handle_script)
+        wh.register_endpoint("gcode/update_guard", self._handle_update_guard)
         wh.register_endpoint("gcode/restart", self._handle_restart)
         wh.register_endpoint("gcode/firmware_restart",
                              self._handle_firmware_restart)
@@ -437,6 +438,10 @@ class GCodeHelper:
                              self._handle_subscribe_output)
     def _handle_help(self, web_request):
         web_request.send(self.gcode.get_command_help())
+    def _handle_update_guard(self, web_request):
+        self.gcode.set_update_lock(web_request.get_client_connection(),
+                                   web_request.get('acquire', types=(bool,)))
+        web_request.send({'locked': self.gcode.is_update_locked()})
     def _handle_script(self, web_request):
         gcode_move = self.printer.lookup_object('gcode_move')
         original_script = web_request.get_str('script')

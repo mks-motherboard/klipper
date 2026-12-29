@@ -94,6 +94,9 @@ class VirtualSD:
             'file_path': self.file_path(),
             'progress': self.progress(),
             'is_active': self.is_active(),
+            'recovering': self.recovering,
+            'recovery_version': RECOVERY_VERSION,
+            'update_locked': self.gcode.is_update_locked(),
             'file_position': self.file_position,
             'file_size': self.file_size,
         }
@@ -118,6 +121,8 @@ class VirtualSD:
             self.gcode.run_script_from_command(
                 "UPDATE_DELAYED_GCODE ID=AUTO_LOG_Z DURATION=%d" % duration)
     def do_resume(self):
+        if self.gcode.is_update_locked():
+            raise self.gcode.error("Software update in progress")
         if self.recovering or self.work_timer is not None:
             raise self.gcode.error("SD busy")
         if self.current_file is None:
@@ -167,7 +172,74 @@ class VirtualSD:
             raise gcmd.error("Missing recovery G-code")
         f.seek(pos)
         return size
+    def _print_mode(self, now):
+        carriage = self.printer.lookup_object('dual_carriage', None)
+        if carriage is not None:
+            mode = carriage.get_status(now)['carriage_1']
+            if mode in ('COPY', 'MIRROR'):
+                return mode + '_MODE'
+        return 'PRIMARY_MODE'
+    def snapshot_recovery(self, saved):
+        # Called under the same G-code mutex as the LOG_Z macro. Keep this
+        # snapshot independent of later SAVE_VARIABLE calls by tool macros.
+        now = self.reactor.monotonic()
+        toolhead = self.printer.lookup_object('toolhead')
+        state = {
+            'version': RECOVERY_VERSION,
+            'filename': saved['filename'], 'byte': saved['byte'],
+            'movement': self.print_stats.gcode_move.snapshot_recovery_state(),
+            'extruder': toolhead.get_status(now)['extruder'],
+            'print_mode': self._print_mode(now),
+        }
+        heaters = self.printer.lookup_object('heaters').heaters
+        for key, name in RECOVERY_HEATERS.items():
+            if name in heaters:
+                state[key] = heaters[name].get_temp(now)[1]
+        return state
+    def _recovery_variables(self, gcmd, saved, status, macro):
+        state = saved.get('resume_state')
+        if (not isinstance(state, dict) or state.get('version') != RECOVERY_VERSION
+                or state.get('filename') != saved['filename']
+                or state.get('byte') != saved.get('byte')
+                or not isinstance(state.get('movement'), dict)):
+            raise gcmd.error("Incomplete or incompatible recovery checkpoint")
+        movement = state['movement']
+        self.print_stats.gcode_move.validate_recovery_state(movement, status)
+        tool = state.get('extruder')
+        mode = state.get('print_mode')
+        if (tool not in ('extruder', 'extruder1')
+                or mode not in ('PRIMARY_MODE', 'COPY_MODE', 'MIRROR_MODE')
+                or (tool == 'extruder1' and not macro.dual_temperature)
+                or (mode != 'PRIMARY_MODE' and (tool != 'extruder'
+                    or self.printer.lookup_object('dual_carriage', None) is None))):
+            raise gcmd.error("Invalid recovery tool or carriage mode")
+        # Z MAX macros physically return to a height before homing X/Y.
+        # Direct-Z macros instead declare the current position; those need
+        # a real lift immediately after SET_KINEMATIC_POSITION.
+        z = movement['last_position'][2]
+        variables = {'current_extruder': 1 if tool == 'extruder' else 2,
+                     'print_mode': mode,
+                     'power_resume_z': z + 2. if macro.requires_zmax else z}
+        heaters = self.printer.lookup_object('heaters').heaters
+        for key, name in RECOVERY_HEATERS.items():
+            if key == 'e2_temp' and not macro.dual_temperature:
+                continue
+            value = state.get(key)
+            heater = heaters.get(name)
+            if (heater is None or type(value) not in (int, float)
+                    or (value != 0. and not heater.min_temp <= value <= heater.max_temp)):
+                raise gcmd.error("Invalid recovery value: " + key)
+            variables[key] = value
+        return variables
+    def cmd_ALLOW_INTERRUPT(self, gcmd):
+        # Legacy screens issue three independent RPCs without waiting for a
+        # reply. Rejecting only the first would start the file at byte zero.
+        self.legacy_recovery = True
+        raise gcmd.error("Legacy power recovery disabled. Update KlipperScreen")
     def cmd_SDCARD_RECOVER_FILE(self, gcmd):
+        if self.gcode.is_update_locked():
+            raise gcmd.error("Software update in progress")
+        self.legacy_recovery = False
         if (self.recovering or self.is_active() or self.current_file is not None
                 or self.save_variables.pending is not None):
             raise gcmd.error("SD busy")
