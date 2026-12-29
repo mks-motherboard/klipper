@@ -3,10 +3,14 @@
 # Copyright (C) 2018  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import os, logging, io
+import os, logging, io, re
 
 VALID_GCODE_EXTS = ['gcode', 'g', 'gco']
 RECOVERY_VERSION = 2
+CHECKPOINT_INTERVAL = 30.
+LOG_Z_CMD = re.compile(br'^[ \t]*(?:N\d+[ \t]*)?LOG_Z(?=[ \t;#*\r\n])',
+                       re.I | re.M)
+PRINT_MOVE = re.compile(r'^\s*(?:N\d+\s*)?G0*[0123](?![\d.])', re.I)
 RECOVERY_HEATERS = {'e1_temp': 'extruder', 'e2_temp': 'extruder1',
                     'bed_temp': 'heater_bed'}
 
@@ -29,6 +33,8 @@ class VirtualSD:
         self.work_timer = None
         self.recovering = self.recovery_cancelled = False
         self.legacy_recovery = False
+        self.checkpoint_mode = 'off'
+        self.next_checkpoint = 0.
         # Error handling
         gcode_macro = self.printer.load_object(config, 'gcode_macro')
         self.gcode = self.printer.lookup_object('gcode')
@@ -149,8 +155,77 @@ class VirtualSD:
             self._finish_job()
         self.file_position = self.next_file_position = self.file_size = 0
     def _finish_job(self):
+        self.checkpoint_mode = 'off'
         self.save_variables.finish_job()
         self._update_log_timer(0)
+    def _select_checkpoint_mode(self):
+        # LOG_Z may be registered on every machine but used by only some
+        # slicers. Check actual commands, even if the first one is late.
+        if 'LOG_Z' in self.gcode.gcode_handlers:
+            f = self.current_file
+            f.seek(0)
+            prefix = b''
+            while not self.must_pause_work:
+                block = f.buffer.read(128 * 1024)
+                eof = not block
+                block = prefix + (block or b'\n')
+                if b'LOG_Z' in block.upper() and LOG_Z_CMD.search(block):
+                    self.checkpoint_mode = 'LOG_Z'
+                    return
+                if eof:
+                    break
+                # Carry a split command, never an unbounded thumbnail/comment.
+                tail = block[block.rfind(b'\n') + 1:].lstrip(b' \t')
+                prefix = tail if len(tail) <= 64 else b';'
+                # Service printer events during the scan of large SD files.
+                self.reactor.pause(self.reactor.NOW)
+            if self.must_pause_work:
+                return
+        macro = self.printer.lookup_object('gcode_macro RESUME_INTERRUPTED', None)
+        self.checkpoint_mode = 'off'
+        if macro is not None and (macro.requires_zmax or macro.direct_z):
+            self.checkpoint_mode = 'auto'
+    def can_checkpoint(self):
+        return (self.checkpoint_mode != 'off' and self.is_active()
+                and self.current_file is not None and not self.must_pause_work
+                and not self.recovering and not self.printer.is_shutdown()
+                and 0 < self.file_position < self.file_size)
+    def _auto_checkpoint(self, before):
+        # Only a completed SD line with forward extrusion and XY travel
+        # qualifies. G92, heating, homing, retractions and parking do not.
+        move = self.print_stats.gcode_move
+        pos = move.last_position
+        if (pos[3] <= before[3] or (pos[0] == before[0] and pos[1] == before[1])
+                or self.checkpoint_mode != 'auto' or not self.can_checkpoint()
+                or self.save_variables.pending is not None):
+            return
+        now = self.reactor.monotonic()
+        self.next_checkpoint = now + 1.
+        status = self.printer.lookup_object('toolhead').get_status(now)
+        if not set('xyz').issubset(status['homed_axes']):
+            return
+        saved = {'was_interrupted': True, 'byte': self.file_position,
+                 'filepath': self.current_file.name,
+                 'filename': os.path.relpath(self.current_file.name,
+                                             self.sdcard_dirname)}
+        state = saved['resume_state'] = self.snapshot_recovery(saved, 'auto')
+        macro = self.printer.lookup_object('gcode_macro RESUME_INTERRUPTED')
+        try:
+            values = self._recovery_variables(self.gcode, saved, status, macro)
+        except self.gcode.error as err:
+            logging.debug("Skipping SD checkpoint: %s", err)
+            return
+        heaters = self.printer.lookup_object('heaters').heaters
+        for key in ('e1_temp', 'e2_temp'):
+            name = RECOVERY_HEATERS[key]
+            if name != state['extruder'] and state['print_mode'] == 'PRIMARY_MODE':
+                continue
+            target = values.get(key, 0.)
+            if target <= 0. or target < heaters[name].min_extrude_temp:
+                return
+        saved['power_resume_z'] = move.get_status(now)['gcode_position'].z
+        self.save_variables.save_checkpoint(saved)
+        self.next_checkpoint = now + CHECKPOINT_INTERVAL
     # G-Code commands
     def cmd_error(self, gcmd):
         raise gcmd.error("SD write not supported")
@@ -418,6 +493,8 @@ class VirtualSD:
         self.current_file = f
         self.file_position = 0
         self.file_size = fsize
+        self.checkpoint_mode = None
+        self.next_checkpoint = 0.
         self.print_stats.set_current_file(filename)
         try:
             # Starting a new job with the same filename must invalidate the
@@ -425,7 +502,8 @@ class VirtualSD:
             with self.save_variables.transaction():
                 if self.save_variables.was_interrupted:
                     self.save_variables.pending['was_interrupted'] = False
-                self.gcode.run_script_from_command("SAVE_LOCATION")
+                if 'SAVE_LOCATION' in self.gcode.gcode_handlers:
+                    self.gcode.run_script_from_command("SAVE_LOCATION")
         except self.gcode.error:
             self._reset_file()
             raise
@@ -469,6 +547,9 @@ class VirtualSD:
         logging.info("Starting SD card print (position %d)", self.file_position)
         self.reactor.unregister_timer(self.work_timer)
         try:
+            if self.checkpoint_mode is None:
+                self._select_checkpoint_mode()
+                logging.info("SD recovery checkpoints: %s", self.checkpoint_mode)
             self.current_file.seek(self.file_position)
         except:
             logging.exception("virtual_sdcard seek")
