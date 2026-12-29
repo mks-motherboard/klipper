@@ -138,9 +138,9 @@ class VirtualSD:
             raise self.gcode.error("SD busy")
         if self.current_file is None:
             raise self.gcode.error("No SD file selected")
-        if self.file_position and self.save_variables.allVariables.get(
-                'was_interrupted') is True:
-            self._update_log_timer(30)
+        if (self.file_position and self.checkpoint_mode == 'LOG_Z'
+                and self.save_variables.was_interrupted):
+            self._update_log_timer(CHECKPOINT_INTERVAL)
         self.must_pause_work = False
         self.work_timer = self.reactor.register_timer(
             self.work_handler, self.reactor.NOW)
@@ -604,6 +604,11 @@ class VirtualSD:
             next_file_position = min(
                 self.file_size, self.file_position + len(line.encode('utf8')) + 1)
             self.next_file_position = next_file_position
+            before = None
+            if (self.checkpoint_mode == 'auto'
+                    and self.reactor.monotonic() >= self.next_checkpoint
+                    and PRINT_MOVE.match(line)):
+                before = tuple(self.print_stats.gcode_move.last_position)
             try:
                 self.gcode.run_script(line)
             except self.gcode.error as e:
@@ -629,6 +634,14 @@ class VirtualSD:
                     break
                 lines = []
                 partial_input = ""
+            # No yield between successful dispatch, offset update and snapshot.
+            # A checkpoint failure must not become a fatal SD print error.
+            if before is not None:
+                try:
+                    self._auto_checkpoint(before)
+                except Exception:
+                    self.next_checkpoint = self.reactor.monotonic() + CHECKPOINT_INTERVAL
+                    logging.exception("Unable to save automatic SD checkpoint")
         logging.info("Exiting SD card print (position %d)", self.file_position)
         self.work_timer = None
         self.cmd_from_sd = False
