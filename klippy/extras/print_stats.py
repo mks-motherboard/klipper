@@ -71,17 +71,19 @@ class PrintStats:
                                    minval=0)
         current_layer = gcmd.get_int("CURRENT_LAYER", self.info_current_layer, \
                                      minval=0)
+        if gcmd.get('CURRENT_LAYER', None) is not None:
+            self.explicit_layer = True
         if total_layer == 0:
+            self.explicit_layer = False
             self.info_total_layer = None
             self.info_current_layer = None
         elif total_layer != self.info_total_layer:
             self.info_total_layer = total_layer
             self.info_current_layer = 0
 
-        if self.info_total_layer is not None and \
-                current_layer is not None and \
-                current_layer != self.info_current_layer:
-            self.info_current_layer = min(current_layer, self.info_total_layer)
+        if total_layer != 0 and current_layer is not None:
+            self.info_current_layer = min(current_layer, total_layer) \
+                if total_layer is not None else current_layer
     def reset(self):
         self.filename = self.error_message = ""
         self.state = "standby"
@@ -89,6 +91,7 @@ class PrintStats:
         self.filament_used = self.total_duration = 0.
         self.print_start_time = self.last_pause_time = None
         self.init_duration = 0.
+        self.explicit_layer = False
         self.info_total_layer = None
         self.info_current_layer = None
     def get_status(self, eventtime):

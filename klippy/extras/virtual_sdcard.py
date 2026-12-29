@@ -11,6 +11,9 @@ CHECKPOINT_INTERVAL = 30.
 LOG_Z_CMD = re.compile(br'^[ \t]*(?:N\d+[ \t]*)?LOG_Z(?=[ \t;#*\r\n])',
                        re.I | re.M)
 PRINT_MOVE = re.compile(r'^\s*(?:N\d+\s*)?G0*[0123](?![\d.])', re.I)
+LAYER_COMMENT = re.compile(
+    r'^\s*;\s*(?:LAYER_COUNT:\s*(\d{1,9})\b|LAYER:\s*(-?\d{1,9})\b|'
+    r'(?:LAYER_CHANGE|CHANGE_LAYER)\b)', re.I)
 RECOVERY_HEATERS = {'e1_temp': 'extruder', 'e2_temp': 'extruder1',
                     'bed_temp': 'heater_bed'}
 
@@ -190,6 +193,21 @@ class VirtualSD:
                 and self.current_file is not None and not self.must_pause_work
                 and not self.recovering and not self.printer.is_shutdown()
                 and 0 < self.file_position < self.file_size)
+    def _layer_comment(self, line):
+        match = LAYER_COMMENT.match(line)
+        if not match:
+            return
+        total, index = match.groups()
+        stats = self.print_stats
+        if total:
+            stats.info_total_layer = int(total) or None
+        elif stats.explicit_layer:
+            return
+        elif index:
+            stats.info_current_layer = max(0, int(index) + 1)
+        else:
+            stats.info_current_layer = (stats.info_current_layer or 0) + 1
+
     def _auto_checkpoint(self, before):
         # Only a completed SD line with forward extrusion and XY travel
         # qualifies. G92, heating, homing, retractions and parking do not.
