@@ -117,6 +117,8 @@ class VirtualSD:
             'progress': self.progress(),
             'is_active': self.is_active(),
             'recovering': self.recovering,
+            'recovery_z_uncertain': (not self.recovering and
+                                     self.save_variables.recovery_z_uncertain()),
             'recovery_stage': self.recovery_stage if self.recovering else None,
             'recovery_version': RECOVERY_VERSION,
             'update_locked': self.gcode.is_update_locked(),
@@ -200,27 +202,57 @@ class VirtualSD:
         self.checkpoint_mode = 'off'
         if macro is not None and (macro.requires_zmax or macro.direct_z):
             self.checkpoint_mode = 'auto'
+            # PrusaSlicer writes the total in the footer. The worker seeks
+            # back to the SD byte offset before dispatching any commands.
+            start = max(0, self.file_size - 65536)
+            f = self.current_file
+            f.seek(start)
+            tail = f.buffer.read(65536).decode('ascii', 'replace')
+            if start:
+                tail = tail.partition('\n')[2]
+            total = LAYER_TOTAL.search(tail)
+            if total:
+                self.print_stats.info_total_layer = int(total.group(1)) or None
+    def has_auto_z_checkpoint(self):
+        # The recovery macro owns the initial Z reference. A delayed boot
+        # assignment is not a measurement and may race either recovery path.
+        if not self.save_variables.was_interrupted:
+            return False
+        saved = self.save_variables.allVariables
+        state = saved.get('resume_state')
+        macro = self.printer.lookup_object('gcode_macro RESUME_INTERRUPTED', None)
+        return (macro is not None and (macro.direct_z or macro.requires_zmax)
+                and isinstance(state, dict) and state.get('version') == RECOVERY_VERSION
+                and state.get('source') == 'auto' and state.get('machine_xyz') is not None
+                and state.get('filename') == saved.get('filename')
+                and state.get('byte') == saved.get('byte'))
     def can_checkpoint(self):
         return (self.checkpoint_mode != 'off' and self.is_active()
                 and self.current_file is not None and not self.must_pause_work
                 and not self.recovering and not self.printer.is_shutdown()
                 and 0 < self.file_position < self.file_size)
     def _layer_comment(self, line):
+        stats = self.print_stats
+        if stats.info_total_layer is None:
+            total = LAYER_TOTAL.match(line)
+            if total:
+                stats.info_total_layer = int(total.group(1)) or None
+                return
         match = LAYER_COMMENT.match(line)
         if not match:
             return
-        total, index = match.groups()
-        stats = self.print_stats
-        if total:
-            stats.info_total_layer = int(total) or None
-        elif stats.explicit_layer:
-            return
-        elif index:
-            stats.info_current_layer = max(0, int(index) + 1)
-            self.layer_marked = True
-        elif not self.layer_marked:
-            stats.info_current_layer = (stats.info_current_layer or 0) + 1
-            self.layer_marked = True
+        index, current, total = match.groups()
+        if index is not None:
+            # Cura numbers from zero, with negative indices for the raft.
+            stats.stage_layer(max(0, int(index) + 1))
+        elif current is not None:
+            # Orca/Bambu report an already one-based layer and a total.
+            if 1 <= int(current) <= int(total):
+                if stats.info_total_layer is None:
+                    stats.info_total_layer = int(total)
+                stats.stage_layer(int(current))
+        else:
+            stats.stage_layer()
 
     def _auto_checkpoint(self, before):
         # Only a completed SD line with forward extrusion and XY travel
@@ -491,6 +523,8 @@ class VirtualSD:
                 or os.path.isabs(name) or '..' in name.split('/')
                 or name.rsplit('.', 1)[-1] not in VALID_GCODE_EXTS):
             raise gcmd.error("Missing or mismatched recovery file")
+        if store.recovery_z_uncertain():
+            raise gcmd.error("Recovery Z reference uncertain: previous direct lift")
         macro = self.printer.lookup_object('gcode_macro RESUME_INTERRUPTED', None)
         if macro is None or 'RESUME_INTERRUPTED' not in self.gcode.gcode_handlers:
             raise gcmd.error("Missing RESUME_INTERRUPTED")
@@ -573,6 +607,8 @@ class VirtualSD:
                     or os.fstat(f.fileno()).st_mtime_ns != modified
                     or self._check_checkpoint(gcmd, f, saved) != size):
                 raise gcmd.error("Recovery file changed")
+            if store.recovery_z_uncertain():
+                store.set_recovery_z_uncertain(False)
             logging.info('Recovery complete: %s at byte %d', name, saved['byte'])
             self.print_stats.set_current_file(name)
             current, total = state.get('current_layer'), state.get('total_layer')

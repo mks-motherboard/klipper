@@ -72,6 +72,19 @@ class SaveVariables:
                 logging.exception("Unable to clear recovery checkpoint")
                 self.printer.lookup_object('gcode').respond_info(
                     "Cannot clear recovery data. Do not resume this job.")
+    def recovery_z_uncertain(self):
+        state = self.allVariables.get('resume_state')
+        return (self.was_interrupted and isinstance(state, dict)
+                and state.get('recovery_z_uncertain') is True)
+    def set_recovery_z_uncertain(self, uncertain):
+        # Persist independently of the discarded macro transaction. Losing
+        # power or disabling the steppers also loses the in-memory Z reference.
+        state = dict(self.allVariables['resume_state'])
+        if uncertain:
+            state['recovery_z_uncertain'] = True
+        else:
+            state.pop('recovery_z_uncertain', None)
+        self._save({'resume_state': state})
     def save_checkpoint(self, saved):
         # Only the SD worker may supply an already validated motion snapshot.
         self._save(saved, snapshot=saved['resume_state'])

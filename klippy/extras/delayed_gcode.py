@@ -4,7 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
-import logging
+import logging, re
 
 class DelayedGcode:
     def __init__(self, config):
@@ -14,6 +14,16 @@ class DelayedGcode:
         self.gcode = self.printer.lookup_object('gcode')
         gcode_macro = self.printer.load_object(config, 'gcode_macro')
         self.timer_gcode = gcode_macro.load_template(config, 'gcode')
+        self.startup_z_zero = False
+        if self.name.upper() == 'KINEMATIC_POSITION':
+            # Match only the static MKS boot placeholder, never evaluate a
+            # template early or suppress a script that also moves an axis.
+            script = config.get('gcode')
+            commands = [line.split(';', 1)[0].split('#', 1)[0].strip()
+                        for line in script.splitlines()]
+            self.startup_z_zero = ('{' not in script and re.fullmatch(
+                r'SET_KINEMATIC_POSITION[ \t]+Z=[+-]?0+(?:\.0*)?',
+                '\n'.join(filter(None, commands)), re.I) is not None)
         self.duration = config.getfloat('initial_duration', 0., minval=0.)
         self.timer_handler = None
         self.inside_timer = self.repeat = False
@@ -25,7 +35,14 @@ class DelayedGcode:
     def _handle_ready(self):
         waketime = self.reactor.NEVER
         if self.duration:
-            waketime = self.reactor.monotonic() + self.duration
+            sd = (self.printer.lookup_object('virtual_sdcard', None)
+                  if self.startup_z_zero else None)
+            if sd is not None and sd.has_auto_z_checkpoint():
+                # Keep the timer registered for explicit UPDATE_DELAYED_GCODE.
+                # Arming it on boot could also overwrite a fast recovery.
+                logging.info("Pending automatic recovery: skip startup Z=0")
+            else:
+                waketime = self.reactor.monotonic() + self.duration
         self.timer_handler = self.reactor.register_timer(
             self._gcode_timer_event, waketime)
     def _gcode_timer_event(self, eventtime):
