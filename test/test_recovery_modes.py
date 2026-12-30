@@ -16,6 +16,11 @@ class RecoveryModesTest(unittest.TestCase):
         self.job = job = test_power_recovery.PowerRecoveryTest()
         self.addCleanup(job.doCleanups)
         job.setUp()
+        # Default fake MCU finishes each motion immediately. Individual
+        # tests can hold or reorder timer callbacks independently of SD reads.
+        job.status['estimated_print_time'] = 0.
+        job.objects['toolhead'].register_lookahead_callback.side_effect = lambda cb: cb(0.)
+        job.sd.reactor.register_callback.side_effect = lambda cb: cb(job.sd.reactor.monotonic())
         for heater in job.objects['heaters'].heaters.values():
             heater.min_extrude_temp = 170.
         job._macro('PRINT_START',
@@ -141,6 +146,77 @@ class RecoveryModesTest(unittest.TestCase):
                         ';LAYER:6', 'G1 Z1.2', 'G1 X2 E2', 'TEST_CAPTURE')
         self.assertEqual([r['resume_state']['current_layer']
                           for r in self.records], [5, 6])
+
+    def test_mcu_lags_file_and_delayed_callback_cannot_rollback(self):
+        job = self.job
+        callbacks = []
+        ends = iter([2., 4.])
+        job.objects['toolhead'].register_lookahead_callback.side_effect = lambda cb: cb(next(ends))
+        job.sd.reactor.register_callback.side_effect = lambda cb, when=0.: callbacks.append((cb, when))
+
+        def advance(cmd):
+            first = callbacks.pop(0)[0]
+            first(0.)
+            self.assertNotIn('resume_state', self.read_record())
+            self.assertEqual(callbacks[-1][1], 2.)
+            job.status['estimated_print_time'] = 2.
+            callbacks.pop()[0](2.)
+            saved = self.read_record()
+            self.assert_checkpoint(saved, self.data.index(b';LAYER:1'), 10)
+            self.assertEqual(saved['resume_state']['current_layer'], 1)
+            self.assertEqual(saved['resume_state']['machine_xyz'], [10., 2., .2])
+            job.status['estimated_print_time'] = 4.
+            callbacks.pop()[0](4.)
+            first(4.)
+            self.assert_checkpoint(self.read_record(), self.data.index(b'TEST_MCU'), 12)
+
+        job.dispatch.register_command('TEST_MCU', advance)
+        self.print_file(';LAYER:0', ';LAYER_CHANGE', 'G1 Z0.2', 'G1 X10 Y2 E1',
+                        ';LAYER:1', 'G1 Z0.4', 'G1 X12 E2', 'TEST_MCU', 'M25', paused=True)
+
+    def test_delayed_callback_after_cancel(self):
+        callbacks = []
+        self.job.sd.reactor.register_callback.side_effect = callbacks.append
+        self.print_file('G1 Z4', 'G1 X10 E1', 'M25', 'G1 X12 E2', paused=True)
+        self.job.sd.do_cancel()
+        callbacks.pop()(1.)
+        self.assert_cleared(self.read_record())
+
+    def test_g92_crlf_restart_and_next_extrusion(self):
+        job = self.job
+        self.data = (';LAYER_COUNT:20\r\n;LAYER:4\r\nG1 Z4\r\nG92 Z1\r\n'
+                     'G1 X10 Y11 E3\r\nG1 X12 Y13 E4\r\nM25\r\nG1 X14 E5\r\n').encode()
+        job.file.write_bytes(self.data)
+        job.run_gcode(job.start)
+        self.run_worker('paused')
+        saved = self.read_record()
+        self.assert_checkpoint(saved, self.data.index(b'G1 X12'), 10)
+        self.assertEqual(saved['power_resume_z'], 1.)
+        job._close()
+        job.sd.print_stats.reset()
+        job.store.loadVariables()
+        job.pos[:] = [0.] * 4
+        job.move.reset_last_position()
+        job.run_gcode(job.recover)
+        self.assertEqual(job.pos, [10., 11., 4., 0.])
+        self.assertEqual(job.move.get_status(0.)['gcode_position'].z, 1.)
+        self.assertEqual(job.sd.print_stats.info_current_layer, 5)
+        self.run_worker('paused')
+        self.assertEqual(job.pos, [12., 13., 4., 1.])
+
+    def test_changed_transform_stops_before_descent(self):
+        job = self.job
+        self.print_file('G1 Z4', 'G1 X10 E1', 'M25', 'G1 X11 E2', paused=True)
+        job._close()
+        job.store.loadVariables()
+        job.store.allVariables['resume_state']['machine_xyz'][0] += .2
+        job.moves.clear()
+        with self.assertRaisesRegex(test_power_recovery.CommandError,
+                                    'Recovery transform changed'):
+            job.run_gcode(job.recover)
+        self.assertTrue(job.store.was_interrupted)
+        self.assertFalse(job.sd.is_active())
+        self.assertEqual(job.pos[2], 6.)
 
     def test_unmarked_fast_z_change(self):
         self.print_file('G1 Z0.2', 'G1 X1 E1', 'G1 Z0.4', 'G1 X2 E2',
