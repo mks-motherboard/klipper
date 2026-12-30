@@ -166,6 +166,48 @@ class BedMesh:
         gcode_move = self.printer.lookup_object('gcode_move')
         gcode_move.reset_last_position()
         self.update_status()
+    def recovery_profile(self):
+        if self.z_mesh is None:
+            return None
+        return {'name': self.pmgr.get_current_profile(),
+                'points': self.z_mesh.get_probed_matrix(),
+                'params': dict(self.z_mesh.get_mesh_params()),
+                'offsets': list(self.z_mesh.mesh_offsets),
+                'fade': [self.fade_start, self.fade_end, self.base_fade_target]}
+
+    def prepare_recovery(self, recorded):
+        # Rebuild from the printer's saved profile, never from untrusted
+        # checkpoint coordinates. Do not apply leveling during XY homing.
+        name = recorded.get('name') if isinstance(recorded, dict) else None
+        profile = self.pmgr.get_profiles().get(name) if isinstance(name, str) else None
+        if not profile:
+            raise self.gcode.error("Recovery bed mesh profile missing")
+        candidate = ZMesh(profile['mesh_params'])
+        candidate.build_mesh(profile['points'])
+        if (recorded.get('points') != candidate.get_probed_matrix()
+                or recorded.get('params') != candidate.get_mesh_params()
+                or recorded.get('fade') != [self.fade_start, self.fade_end,
+                                            self.base_fade_target]):
+            raise self.gcode.error("Recovery bed mesh profile changed")
+        offsets = recorded.get('offsets')
+        if (not isinstance(offsets, list) or len(offsets) != 2
+                or any(type(v) not in (float, int) or not math.isfinite(v)
+                       for v in offsets)):
+            raise self.gcode.error("Invalid recovery mesh offsets")
+        candidate.set_mesh_offsets(offsets)
+        return candidate
+
+    def recovery_z(self, candidate, target):
+        if candidate is None:
+            return target[2]
+        fade = 0.
+        if self.fade_end != self.FADE_DISABLE:
+            fade = self.base_fade_target
+            if fade is None:
+                fade = candidate.get_z_average()
+        factor = self.get_z_factor(target[2])
+        return target[2] + fade + factor * (candidate.calc_z(*target[:2]) - fade)
+
     def get_z_factor(self, z_pos):
         if z_pos >= self.fade_end:
             return 0.
