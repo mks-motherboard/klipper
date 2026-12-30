@@ -510,6 +510,12 @@ class VirtualSD:
                 raise gcmd.error("Z MAX already triggered: check QUERY_ZMAX_PROBE")
         elif not macro.direct_z:
             raise gcmd.error("Unsupported Z recovery macro")
+        elif (state.get('machine_xyz') is not None and 'z' in status['homed_axes']
+              and 'position' in status
+              and abs(status['position'][2] - variables['power_resume_z']) > .001):
+            # A previous attempt may have already lifted the nozzle. Never
+            # relabel an already known Z as the original checkpoint height.
+            raise gcmd.error("Recovery XYZ mismatch: Z already moved")
         path = os.path.join(self.sdcard_dirname, name)
         self.recovery_cancelled = False
         self.recovery_stage = 'prepare'
