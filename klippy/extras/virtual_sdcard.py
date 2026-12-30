@@ -405,24 +405,62 @@ class VirtualSD:
                 raise gcmd.error("Invalid recovery value: " + key)
             variables[key] = value
         return variables
-    def _check_resume_transform(self, gcmd, state):
+    def _prepare_resume_mesh(self, gcmd, state):
+        xyz = state.get('machine_xyz')
+        if xyz is None:
+            return None
+        mesh = self.printer.lookup_object('bed_mesh', None)
+        target = state['movement']['last_position'][:3]
+        recorded = state.get('bed_mesh')
+        if recorded is not None:
+            if mesh is None:
+                raise gcmd.error("Recovery bed mesh profile missing")
+            candidate = mesh.prepare_recovery(recorded)
+            self._check_resume_transform(gcmd, state, candidate)
+            return recorded
+        if 'bed_mesh' in state:
+            if mesh is not None and mesh.z_mesh is not None:
+                raise gcmd.error("Recovery bed mesh profile changed")
+        elif (mesh is not None and mesh.z_mesh is None
+              and abs(target[2] - xyz[2]) > .001):
+            # Older MKS records have no profile ID. Only accept the sole
+            # default profile explicitly loaded by the full homing macro.
+            config = self.printer.lookup_object('configfile')
+            raw = config.get_status(self.reactor.monotonic())['config']
+            script = raw.get('homing_override', {}).get('gcode', '')
+            if (set(mesh.pmgr.get_profiles()) == {'default'}
+                    and re.search(r'(?im)^[ \t]*BED_MESH_PROFILE[ \t]+'
+                                  r'LOAD="?default"?[ \t]*(?:[;#].*)?$', script)):
+                profile = mesh.pmgr.get_profiles()['default']
+                recorded = {'name': 'default', 'params': profile['mesh_params'],
+                            'points': [list(row) for row in profile['points']],
+                            'offsets': [0., 0.],
+                            'fade': [mesh.fade_start, mesh.fade_end,
+                                     mesh.base_fade_target]}
+                candidate = mesh.prepare_recovery(recorded)
+                self._check_resume_transform(gcmd, state, candidate)
+                logging.info("Validated legacy recovery against default mesh")
+                return recorded
+        self._check_resume_transform(gcmd, state)
+        return None
+
+    def _check_resume_transform(self, gcmd, state, candidate=None):
         xyz = state.get('machine_xyz')
         if xyz is None:
             return
         target = state['movement']['last_position'][:3]
         mesh = self.printer.lookup_object('bed_mesh', None)
         transform = self.print_stats.gcode_move.move_transform
-        # Verify the standard transform before descending onto the part.
-        # Other transform chains get the final toolhead check after travel.
         if transform is not None and transform is not mesh:
+            if candidate is not None:
+                raise gcmd.error("Unsupported recovery mesh transform")
             return
-        if transform is not None:
-            offset = mesh.fade_target
-            if mesh.z_mesh is not None:
-                factor = mesh.get_z_factor(target[2])
-                offset += factor * (mesh.z_mesh.calc_z(*target[:2]) - offset)
-            target[2] += offset
+        if mesh is not None and transform is mesh:
+            active = candidate if candidate is not None else mesh.z_mesh
+            target[2] = mesh.recovery_z(active, target)
         if any(not abs(target[i] - xyz[i]) <= .001 for i in range(3)):
+            logging.error("Recovery transform mismatch: expected=%s calculated=%s",
+                          xyz, target)
             raise gcmd.error("Recovery transform changed: check bed mesh and offsets")
 
     def cmd_ALLOW_INTERRUPT(self, gcmd):
@@ -483,6 +521,7 @@ class VirtualSD:
                 raise gcmd.error("Recovery file not found")
             f = io.open(path, 'r', encoding='utf8', newline='')
             size = self._check_checkpoint(gcmd, f, saved)
+            profile = self._prepare_resume_mesh(gcmd, state)
             before = probe.zmax_count if macro.requires_zmax else None
             modified = os.fstat(f.fileno()).st_mtime_ns
             restoring = True
@@ -502,6 +541,12 @@ class VirtualSD:
             if (status['extruder'] != state['extruder']
                     or self._print_mode(now) != state['print_mode']):
                 raise gcmd.error("Recovery tool or carriage mode mismatch")
+            if profile is not None:
+                mesh = self.printer.lookup_object('bed_mesh')
+                candidate = mesh.prepare_recovery(profile)
+                mesh.pmgr.current_profile = profile['name']
+                mesh.set_mesh(candidate)
+                logging.info("Restored recovery mesh %s", profile['name'])
             self._check_resume_transform(gcmd, state)
             self.recovery_stage = 'position'
             self.print_stats.gcode_move.restore_recovery_state(state['movement'])
