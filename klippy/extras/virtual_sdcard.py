@@ -250,6 +250,8 @@ class VirtualSD:
         state = saved['resume_state'] = self.snapshot_recovery(saved, 'auto')
         toolhead = self.printer.lookup_object('toolhead')
         state['machine_xyz'] = list(toolhead.get_position()[:3])
+        mesh = self.printer.lookup_object('bed_mesh', None)
+        state['bed_mesh'] = mesh.recovery_profile() if mesh is not None else None
         macro = self.printer.lookup_object('gcode_macro RESUME_INTERRUPTED')
         try:
             values = self._recovery_variables(self.gcode, saved, status, macro)
