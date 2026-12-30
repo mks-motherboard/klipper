@@ -129,8 +129,22 @@ class ForceMove:
         x = gcmd.get_float('X', curpos[0])
         y = gcmd.get_float('Y', curpos[1])
         z = gcmd.get_float('Z', curpos[2])
+        sd = self.printer.lookup_object('virtual_sdcard', None)
+        skip_z = (sd is not None and sd.recovery_boot_timer is not None
+                  and not sd.recovering and gcmd.get('Z', None) is not None
+                  and z == 0.)
+        if skip_z:
+            # A boot placeholder is not a measurement. Preserve both the
+            # real Z and its homing status, including on a combined XYZ set.
+            logging.info("Pending recovery: skipped startup Z=0 from %s",
+                         sd.recovery_boot_timer)
+            if gcmd.get('X', None) is None and gcmd.get('Y', None) is None:
+                return
+            z = curpos[2]
         logging.info("SET_KINEMATIC_POSITION pos=%.3f,%.3f,%.3f", x, y, z)
         for pos, axis in enumerate('XYZ'):
+            if pos == 2 and skip_z:
+                continue
             if gcmd.get(axis, None) is not None:
                 toolhead.set_position([x, y, z, curpos[3]], homing_axes=[pos])
 

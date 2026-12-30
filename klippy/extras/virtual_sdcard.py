@@ -40,6 +40,7 @@ class VirtualSD:
         self.checkpoint_serial = self.committed_serial = 0
         self.recovering = self.recovery_cancelled = False
         self.recovery_stage = None
+        self.recovery_boot_timer = None
         self.legacy_recovery = False
         self.checkpoint_mode = 'off'
         self.next_checkpoint = 0.
