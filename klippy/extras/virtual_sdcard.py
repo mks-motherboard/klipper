@@ -367,6 +367,14 @@ class VirtualSD:
             raise gcmd.error("Incomplete or incompatible recovery checkpoint")
         movement = state['movement']
         self.print_stats.gcode_move.validate_recovery_state(movement, status)
+        xyz = state.get('machine_xyz')
+        if xyz is not None:
+            if (not isinstance(xyz, list) or len(xyz) != 3
+                    or any(type(v) not in (float, int)
+                           or not status['axis_minimum'][i] <= v <=
+                           status['axis_maximum'][i] - (2. if i == 2 else 0.)
+                           for i, v in enumerate(xyz))):
+                raise gcmd.error("Invalid recovery machine coordinates")
         tool = state.get('extruder')
         mode = state.get('print_mode')
         if (tool not in ('extruder', 'extruder1')
@@ -379,6 +387,8 @@ class VirtualSD:
         # Direct-Z macros instead declare the current position; those need
         # a real lift immediately after SET_KINEMATIC_POSITION.
         z = movement['last_position'][2]
+        if xyz is not None:
+            z = max(z, xyz[2]) if macro.requires_zmax else xyz[2]
         variables = {'current_extruder': 1 if tool == 'extruder' else 2,
                      'print_mode': mode,
                      'power_resume_z': z + 2. if macro.requires_zmax else z}
@@ -393,6 +403,26 @@ class VirtualSD:
                 raise gcmd.error("Invalid recovery value: " + key)
             variables[key] = value
         return variables
+    def _check_resume_transform(self, gcmd, state):
+        xyz = state.get('machine_xyz')
+        if xyz is None:
+            return
+        target = state['movement']['last_position'][:3]
+        mesh = self.printer.lookup_object('bed_mesh', None)
+        transform = self.print_stats.gcode_move.move_transform
+        # Verify the standard transform before descending onto the part.
+        # Other transform chains get the final toolhead check after travel.
+        if transform is not None and transform is not mesh:
+            return
+        if transform is not None:
+            offset = mesh.fade_target
+            if mesh.z_mesh is not None:
+                factor = mesh.get_z_factor(target[2])
+                offset += factor * (mesh.z_mesh.calc_z(*target[:2]) - offset)
+            target[2] += offset
+        if any(not abs(target[i] - xyz[i]) <= .001 for i in range(3)):
+            raise gcmd.error("Recovery transform changed: check bed mesh and offsets")
+
     def cmd_ALLOW_INTERRUPT(self, gcmd):
         # Legacy screens issue three independent RPCs without waiting for a
         # reply. Rejecting only the first would start the file at byte zero.
@@ -470,11 +500,17 @@ class VirtualSD:
             if (status['extruder'] != state['extruder']
                     or self._print_mode(now) != state['print_mode']):
                 raise gcmd.error("Recovery tool or carriage mode mismatch")
+            self._check_resume_transform(gcmd, state)
             self.recovery_stage = 'position'
             self.print_stats.gcode_move.restore_recovery_state(state['movement'])
             toolhead.wait_moves()
             if self.recovery_cancelled or self.printer.is_shutdown():
                 raise gcmd.error("Power recovery interrupted")
+            xyz = state.get('machine_xyz')
+            if xyz is not None:
+                actual = toolhead.get_position()
+                if any(not abs(actual[i] - xyz[i]) <= .001 for i in range(3)):
+                    raise gcmd.error("Recovery XYZ mismatch: check bed mesh and offsets")
             if (not os.path.samestat(os.fstat(f.fileno()), os.stat(path))
                     or os.fstat(f.fileno()).st_mtime_ns != modified
                     or self._check_checkpoint(gcmd, f, saved) != size):
