@@ -204,6 +204,95 @@ class RecoveryModesTest(unittest.TestCase):
         self.run_worker('paused')
         self.assertEqual(job.pos, [12., 13., 4., 1.])
 
+    def mesh_checkpoint(self, legacy=False):
+        from extras.bed_mesh import BedMesh, MoveSplitter, ProfileManager
+        from unittest.mock import Mock
+        job = self.job
+        mesh = job.objects['bed_mesh'] = BedMesh.__new__(BedMesh)
+        mesh.toolhead = job.objects['toolhead']
+        mesh.printer = job.sd.printer
+        mesh.gcode = job.dispatch
+        mesh.bmc = Mock(points=[])
+        mesh.last_position = [0.] * 4
+        mesh.fade_start = mesh.fade_end = mesh.FADE_DISABLE
+        mesh.base_fade_target = None
+        mesh.log_fade_complete = False
+        mesh.splitter = MoveSplitter(job.cfg, job.dispatch)
+        mesh.splitter.split_delta_z = .025
+        mesh.splitter.move_check_distance = 5.
+        pm = mesh.pmgr = ProfileManager.__new__(ProfileManager)
+        pm.gcode, pm.bedmesh = job.dispatch, mesh
+        pm.profiles = {'default': {
+            'points': ((.205,) * 3,) * 3,
+            'mesh_params': dict(min_x=0., min_y=0., max_x=200., max_y=200.,
+                                mesh_x_pps=0, mesh_y_pps=0, x_count=3,
+                                y_count=3, algo='direct', tension=.2)}}
+        job.move.set_move_transform(mesh)
+        pm.load_profile('default')
+        config = job.objects['configfile'] = Mock()
+        config.get_status.return_value = {'config': {'homing_override': {
+            'gcode': 'G28\n    BED_MESH_PROFILE LOAD=default'}}}
+        self.print_file(';LAYER:31', 'G1 Z8.05', 'G1 X103.967 Y108.446 E3',
+                        'M25', 'G1 X110 E4', paused=True)
+        job._close()
+        job.store.loadVariables()
+        if legacy:
+            del job.store.allVariables['resume_state']['bed_mesh']
+        job.sd.print_stats.reset()
+        mesh.set_mesh(None)
+        job.pos[:] = [0.] * 4
+        job.moves.clear()
+        job.move.reset_last_position()
+        job.expected_z = job.store.allVariables['resume_state']['machine_xyz'][2]
+        return mesh
+
+    def test_mesh_recovery_matches_printed_xyz(self):
+        mesh = self.mesh_checkpoint()
+        self.check_mesh_resume(mesh)
+
+    def test_legacy_default_mesh(self):
+        mesh = self.mesh_checkpoint(legacy=True)
+        self.check_mesh_resume(mesh)
+
+    def check_mesh_resume(self, mesh):
+        job = self.job
+        job.run_gcode(job.recover)
+        self.assertIsNotNone(mesh.z_mesh)
+        self.assertEqual(job.sd.print_stats.info_current_layer, 32)
+        self.assertEqual(job.pos[:2], [103.967, 108.446])
+        self.assertAlmostEqual(job.pos[2], 8.255)
+        self.assertAlmostEqual(job.move.get_status(0.)['gcode_position'].z, 8.05)
+        self.run_worker('paused')
+        job.run_gcode('M24')
+        self.run_worker('complete')
+        self.assertAlmostEqual(job.pos[2], 8.255)
+        self.assertAlmostEqual(job.pos[3], 1.)
+
+    def test_changed_mesh_even_away_from_checkpoint(self):
+        mesh = self.mesh_checkpoint()
+        mesh.pmgr.profiles['default']['points'] = ((.4, .205, .205),) + ((.205,) * 3,) * 2
+        with self.assertRaisesRegex(test_power_recovery.CommandError,
+                                    'Recovery bed mesh profile changed'):
+            self.job.run_gcode(self.job.recover)
+        self.assertTrue(self.job.store.was_interrupted)
+        self.assertEqual(self.job.moves, [])
+
+    def test_already_lifted_direct_z_rejected(self):
+        self.mesh_checkpoint()
+        self.job.status['position'] = (0., 0., 10.255, 0.)
+        with self.assertRaisesRegex(test_power_recovery.CommandError, 'Z already moved'):
+            self.job.run_gcode(self.job.recover)
+        self.assertEqual(self.job.moves, [])
+        self.assertTrue(self.job.store.was_interrupted)
+
+    def test_legacy_ambiguous_mesh_rejected(self):
+        mesh = self.mesh_checkpoint(legacy=True)
+        mesh.pmgr.profiles['other'] = mesh.pmgr.profiles['default']
+        with self.assertRaisesRegex(test_power_recovery.CommandError,
+                                    'Recovery transform changed'):
+            self.job.run_gcode(self.job.recover)
+        self.assertEqual(self.job.moves, [])
+
     def test_changed_transform_stops_before_descent(self):
         job = self.job
         self.print_file('G1 Z4', 'G1 X10 E1', 'M25', 'G1 X11 E2', paused=True)
@@ -216,7 +305,7 @@ class RecoveryModesTest(unittest.TestCase):
             job.run_gcode(job.recover)
         self.assertTrue(job.store.was_interrupted)
         self.assertFalse(job.sd.is_active())
-        self.assertEqual(job.pos[2], 6.)
+        self.assertEqual(job.moves, [])
 
     def test_unmarked_fast_z_change(self):
         self.print_file('G1 Z0.2', 'G1 X1 E1', 'G1 Z0.4', 'G1 X2 E2',
