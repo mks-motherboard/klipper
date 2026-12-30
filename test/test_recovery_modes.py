@@ -210,7 +210,7 @@ class RecoveryModesTest(unittest.TestCase):
         self.run_worker('paused')
         self.assertEqual(job.pos, [12., 13., 4., 1.])
 
-    def mesh_checkpoint(self, legacy=False):
+    def mesh_checkpoint(self, legacy=False, lines=None, points=None):
         from extras.bed_mesh import BedMesh, MoveSplitter, ProfileManager
         from unittest.mock import Mock
         job = self.job
@@ -229,7 +229,7 @@ class RecoveryModesTest(unittest.TestCase):
         pm = mesh.pmgr = ProfileManager.__new__(ProfileManager)
         pm.gcode, pm.bedmesh = job.dispatch, mesh
         pm.profiles = {'default': {
-            'points': ((.205,) * 3,) * 3,
+            'points': points or ((.205,) * 3,) * 3,
             'mesh_params': dict(min_x=0., min_y=0., max_x=200., max_y=200.,
                                 mesh_x_pps=0, mesh_y_pps=0, x_count=3,
                                 y_count=3, algo='direct', tension=.2)}}
@@ -238,8 +238,9 @@ class RecoveryModesTest(unittest.TestCase):
         config = job.objects['configfile'] = Mock()
         config.get_status.return_value = {'config': {'homing_override': {
             'gcode': 'G28\n    BED_MESH_PROFILE LOAD=default'}}}
-        self.print_file(';LAYER:31', 'G1 Z8.05', 'G1 X103.967 Y108.446 E3',
-                        'M25', 'G1 X110 E4', paused=True)
+        if lines is None:
+            lines = [';LAYER:31', 'G1 Z8.05', 'G1 X103.967 Y108.446 E3']
+        self.print_file(*lines, 'M25', 'G1 X110 E4', paused=True)
         job._close()
         job.store.loadVariables()
         if legacy:
@@ -252,8 +253,221 @@ class RecoveryModesTest(unittest.TestCase):
         job.expected_z = job.store.allVariables['resume_state']['machine_xyz'][2]
         return mesh
 
+    def boot_z_timer(self, script='SET_KINEMATIC_POSITION Z=0'):
+        from extras.delayed_gcode import DelayedGcode
+        from extras.force_move import ForceMove
+        job = self.job
+        job.status.update(homed_axes='', position=job.pos)
+        force = ForceMove.__new__(ForceMove)
+        force.printer = job.sd.printer
+        def set_position(pos, homing_axes):
+            self.assertEqual(homing_axes, [2])
+            job.status['homed_axes'] = 'z'
+            job.pos[:] = pos
+            job.move.reset_last_position()
+        def home_xy(cmd):
+            self.assertEqual(job.status['homed_axes'], 'z')
+            job._home_xy(cmd)
+            job.status['homed_axes'] = 'xyz'
+        job.objects['toolhead'].set_position.side_effect = set_position
+        job.dispatch.register_command('SET_KINEMATIC_POSITION', None)
+        job.dispatch.register_command('SET_KINEMATIC_POSITION',
+                                      force.cmd_SET_KINEMATIC_POSITION)
+        job.dispatch.gcode_handlers['G28'] = home_xy
+        job.cfg.get_name.return_value = 'delayed_gcode KINEMATIC_POSITION'
+        job.cfg.get.side_effect = {'gcode': script}.get
+        job.cfg.getfloat.return_value = .2
+        timer = DelayedGcode(job.cfg)
+        timer._handle_ready()
+        callback, wake = job.sd.reactor.register_timer.call_args[0]
+        if wake != job.sd.reactor.NEVER:
+            callback(wake)
+        return timer
+
+    def test_auto_resume_after_startup_z_timer(self):
+        job = self.job
+        self.mesh_checkpoint(lines=[';LAYER:17', 'G1 Z4.55', 'G1 X107.387 Y125.860 E3'])
+        self.boot_z_timer()
+        job.run_gcode(job.recover)
+        self.assertEqual(job.sd.print_stats.info_current_layer, 18)
+        self.assertEqual(job.pos[:2], [107.387, 125.86])
+        self.assertAlmostEqual(job.pos[2], 4.755)
+        self.assertAlmostEqual(job.move.get_status(0.)['gcode_position'].z, 4.55)
+        self.assertEqual(job.objects['toolhead'].set_position.call_count, 1)
+        self.assertAlmostEqual(job.moves[0][2], 6.755)
+        self.assertNotIn('recovery_z_uncertain', self.read_record()['resume_state'])
+        self.assertFalse(job.sd.get_status(0.)['recovery_z_uncertain'])
+        self.assertEqual(job.sd.file_position, self.data.index(b'M25'))
+
+    def test_normal_startup_z_timer(self):
+        self.boot_z_timer()
+        self.assertEqual(self.job.status['homed_axes'], 'z')
+        self.assertEqual(self.job.moves, [])
+
+    def test_pending_recovery_keeps_explicit_z_assignment_protected(self):
+        self.mesh_checkpoint()
+        self.boot_z_timer('# init\n  SET_KINEMATIC_POSITION Z=0.0 ; init')
+        self.assertEqual(self.job.status['homed_axes'], '')
+        self.job.run_gcode('SET_KINEMATIC_POSITION Z=0')
+        with self.assertRaisesRegex(test_power_recovery.CommandError, 'Z already moved'):
+            self.job.run_gcode(self.job.recover)
+        self.assertEqual(self.job.moves, [])
+        self.assertTrue(self.job.store.was_interrupted)
+
+    def test_explicit_reschedule_after_skip(self):
+        self.mesh_checkpoint()
+        timer = self.boot_z_timer()
+        self.job.run_gcode('UPDATE_DELAYED_GCODE ID=KINEMATIC_POSITION DURATION=3')
+        timer.reactor.update_timer.assert_called_once_with(timer.timer_handler, 3.)
+
+    def test_second_attempt_after_lift_stays_blocked(self):
+        job = self.job
+        self.mesh_checkpoint(lines=[';LAYER:17', 'G1 Z4.55', 'G1 X107.387 Y125.860 E3'])
+        self.boot_z_timer()
+        def fail_heat(cmd):
+            raise test_power_recovery.CommandError('Preheat interrupted')
+        job.dispatch.gcode_handlers['M109'] = fail_heat
+        with self.assertRaisesRegex(test_power_recovery.CommandError, 'Preheat interrupted'):
+            job.run_gcode(job.recover)
+        lifted = list(job.moves)
+        with self.assertRaisesRegex(test_power_recovery.CommandError,
+                                    'Z reference uncertain: previous direct lift'):
+            job.run_gcode(job.recover)
+        self.assertTrue(self.read_record()['resume_state']['recovery_z_uncertain'])
+        # Even after motor disable or a new boot, a second lift is unsafe.
+        job.store.loadVariables()
+        job.status['homed_axes'] = ''
+        job.pos[:] = [0.] * 4
+        job.move.reset_last_position()
+        self.assertTrue(job.sd.get_status(0.)['recovery_z_uncertain'])
+        with self.assertRaisesRegex(test_power_recovery.CommandError,
+                                    'Z reference uncertain: previous direct lift'):
+            job.run_gcode(job.recover)
+        self.assertEqual(job.moves, lifted)
+        self.assertTrue(job.store.was_interrupted)
+        self.assertFalse(job.sd.is_active())
+
+    def test_auto_without_machine_coordinates_stops_before_motion(self):
+        job = self.job
+        self.mesh_checkpoint()
+        del job.store.allVariables['resume_state']['machine_xyz']
+        with self.assertRaisesRegex(test_power_recovery.CommandError,
+                                    'Invalid recovery machine coordinates'):
+            job.run_gcode(job.recover)
+        self.assertEqual(job.moves, [])
+        self.assertFalse(job.store.recovery_z_uncertain())
+
+    def test_recovery_macro_with_second_lift_is_rejected(self):
+        job = self.job
+        self.mesh_checkpoint()
+        macro = job.objects['gcode_macro RESUME_INTERRUPTED']
+        script = """
+            SET_KINEMATIC_POSITION Z={printer.save_variables.variables.power_resume_z}
+            G91
+            G1Z2 F300
+            G90
+            G28 X Y
+        """
+        job.cfg.get.side_effect = {'gcode': script}.get
+        macro.template = job.objects['gcode_macro'].load_template(job.cfg, 'gcode')
+        with self.assertRaisesRegex(test_power_recovery.CommandError,
+                                    'Unsupported direct Z recovery sequence'):
+            job.run_gcode(job.recover)
+        self.assertEqual(job.moves, [])
+        self.assertFalse(job.store.recovery_z_uncertain())
+
+    def test_zmax_no_confirmation_blocks_descent(self):
+        from unittest.mock import Mock
+        job = self.job
+        self.mesh_checkpoint()
+        macro = job.objects['gcode_macro RESUME_INTERRUPTED']
+        script = """
+            ZMAX_PROBE_CALIBRATE
+            SET_KINEMATIC_POSITION Z=200
+            G1 F2000 Z{printer.save_variables.variables.power_resume_z}
+            G28 X Y
+        """
+        job.cfg.get.side_effect = {'gcode': script}.get
+        macro.template = job.objects['gcode_macro'].load_template(job.cfg, 'gcode')
+        macro.requires_zmax = True
+        probe = job.objects['probe'] = Mock(zmax_pin='!PE4', zmax_count=0)
+        probe.query_zmax.return_value = False
+        config = job.objects['configfile'].get_status.return_value['config']
+        config['probe'] = {'z_max_position': '200'}
+        job.dispatch.register_command('ZMAX_PROBE_CALIBRATE', lambda cmd: None)
+        self.boot_z_timer()
+        with self.assertRaisesRegex(test_power_recovery.CommandError,
+                                    'Recovery incomplete'):
+            job.run_gcode(job.recover)
+        self.assertEqual(job.moves, [])
+        self.assertEqual(job.pos[2], 0.)
+        self.assertFalse(job.store.recovery_z_uncertain())
+        self.assertTrue(job.store.was_interrupted)
+        # A real probe supplies a fresh reference even if the last tool
+        # or a G92 left a nonzero origin after the failed attempt.
+        job.run_gcode('G92 Z1.1')
+        job.dispatch.gcode_handlers['ZMAX_PROBE_CALIBRATE'] = lambda cmd: setattr(
+            probe, 'zmax_count', probe.zmax_count + 1)
+        job.run_gcode(job.recover)
+        self.assertAlmostEqual(job.moves[0][2], 10.255)
+        self.assertAlmostEqual(job.pos[2], 8.255)
+        self.assertAlmostEqual(job.move.get_status(0.)['gcode_position'].z, 8.05)
+
+    def test_marker_write_failure_does_not_lift(self):
+        job = self.job
+        self.mesh_checkpoint()
+        self.boot_z_timer()
+        original = self.read_record()
+        with self.assertLogs(level='WARNING'), patch.object(
+                os, 'replace', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(test_power_recovery.CommandError, 'Unable to save'):
+                job.run_gcode(job.recover)
+        self.assertEqual(self.read_record(), original)
+        self.assertEqual(job.moves, [])
+        self.assertTrue(job.move.absolute_coord)
+        job.run_gcode(job.recover)
+        self.assertTrue(job.sd.is_active())
+
+    def test_varying_mesh_keeps_machine_height_during_xy_travel(self):
+        job = self.job
+        mesh = self.mesh_checkpoint(points=((.50, .205, .205), (.205,) * 3, (.205,) * 3))
+        self.boot_z_timer()
+        mesh.pmgr.load_profile('default')
+        job.run_gcode(job.recover)
+        self.assertGreaterEqual(len(job.moves), 3)
+        for move in job.moves[:-1]:
+            self.assertAlmostEqual(move[2], 10.255)
+            self.assertEqual(move[3], 0.)
+        self.assertAlmostEqual(job.moves[-1][2], 8.255)
+        self.assertAlmostEqual(job.move.last_position[2], 8.05)
+        self.assertIsNotNone(mesh.z_mesh)
+        self.run_worker('paused')
+        job.run_gcode('M24')
+        self.run_worker('complete')
+        self.assertAlmostEqual(job.pos[2], 8.255)
+        self.assertAlmostEqual(job.pos[3], 1.)
+
+    def test_custom_startup_script_not_suppressed(self):
+        self.mesh_checkpoint()
+        self.boot_z_timer('SET_KINEMATIC_POSITION Z=0\nG1 Z2 F300')
+        self.assertEqual(self.job.pos[2], 2.)
+        with self.assertRaisesRegex(test_power_recovery.CommandError, 'Z already moved'):
+            self.job.run_gcode(self.job.recover)
+
+    def test_zmax_auto_does_not_race_startup_timer(self):
+        self.mesh_checkpoint()
+        self.job.objects['gcode_macro RESUME_INTERRUPTED'].requires_zmax = True
+        self.boot_z_timer()
+        self.assertEqual(self.job.status['homed_axes'], '')
+
     def test_mesh_recovery_matches_printed_xyz(self):
         mesh = self.mesh_checkpoint()
+        self.check_mesh_resume(mesh)
+
+    def test_legacy_active_mesh_is_suspended_for_travel(self):
+        mesh = self.mesh_checkpoint(legacy=True)
+        mesh.pmgr.load_profile('default')
+        self.boot_z_timer()
         self.check_mesh_resume(mesh)
 
     def test_legacy_default_mesh(self):
