@@ -42,6 +42,7 @@ class VirtualSD:
         self.next_checkpoint = 0.
         self.checkpoint_z = None
         self.checkpoint_layer = None
+        self.layer_marked = False
         self.retry_checkpoint = 0.
         # Error handling
         gcode_macro = self.printer.load_object(config, 'gcode_macro')
@@ -214,8 +215,10 @@ class VirtualSD:
             return
         elif index:
             stats.info_current_layer = max(0, int(index) + 1)
-        else:
+            self.layer_marked = True
+        elif not self.layer_marked:
             stats.info_current_layer = (stats.info_current_layer or 0) + 1
+            self.layer_marked = True
 
     def _auto_checkpoint(self, before):
         # Only a completed SD line with forward extrusion and XY travel
@@ -227,6 +230,7 @@ class VirtualSD:
                 or self.save_variables.pending is not None):
             return
         now = self.reactor.monotonic()
+        self.layer_marked = False
         layer = self.print_stats.info_current_layer
         # Ignore travel hops. Continuous sloped extrusion (vase mode)
         # keeps the timed cadence instead of syncing every segment.
@@ -484,6 +488,7 @@ class VirtualSD:
                     and current <= (self.print_stats.info_total_layer or current)):
                 self.print_stats.info_current_layer = current
             self.print_stats.explicit_layer = state.get('explicit_layer') is True
+            self.layer_marked = False
             self.checkpoint_layer = self.print_stats.info_current_layer
             self.checkpoint_z = state['movement']['last_position'][2]
             self.retry_checkpoint = 0.
@@ -584,6 +589,7 @@ class VirtualSD:
         self.next_checkpoint = 0.
         self.checkpoint_z = None
         self.checkpoint_layer = None
+        self.layer_marked = False
         self.retry_checkpoint = 0.
         self.print_stats.set_current_file(filename)
         try:
