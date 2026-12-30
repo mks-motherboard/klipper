@@ -88,6 +88,80 @@ class RecoveryMacrosTest(unittest.TestCase):
         job.objects['homing_override'] = HomingOverride(job.cfg)
         return axes
 
+    def install_heating(self, job, tool, mode, dual):
+        heaters = job.objects['heaters'].heaters
+        targets = {'extruder': 220., 'extruder1': 215.}
+        required = [tool] if mode == 'PRIMARY' else list(targets)
+        # The shipped K400 T1 limit of 10 C must never allow a cold lift.
+        release = {name: (170. if heaters[name].min_extrude_temp == 10.
+                          else heaters[name].min_extrude_temp) for name in required}
+        final = [(None, 60.), (0, 220.)] + ([(1, 215.)] if dual else [])
+        starters, heat = [], []
+        for heater in heaters.values():
+            heater.get_temp.return_value = (20., 0.)
+
+        def start(heater, temp, wait=False):
+            self.assertEqual(job.sd.recovery_stage, 'nozzle')
+            self.assertFalse(job.moves)
+            self.assertFalse(wait)
+            name, = [key for key, value in heaters.items() if value is heater]
+            self.assertIn(name, required)
+            self.assertEqual(temp, release[name])
+            starters.append(name)
+            heater.get_temp.return_value = (20., temp)
+
+        def wait_nozzle(cmd):
+            self.assertEqual(job.sd.recovery_stage, 'nozzle')
+            self.assertFalse(job.moves)
+            self.assertEqual(starters, required)
+            job.objects['toolhead'].set_position.assert_not_called()
+            name = cmd.get('SENSOR')
+            self.assertIn(name, starters)
+            heater = heaters[name]
+            minimum = cmd.get_float('MINIMUM')
+            self.assertEqual(minimum, release[name])
+            self.assertIsNone(cmd.get('MAXIMUM', None))
+            heater.get_temp.return_value = (max(20., minimum), minimum)
+
+        def check_release():
+            self.assertEqual(job.sd.recovery_stage, 'lift')
+            self.assertEqual(starters, required)
+            self.assertFalse(heat)
+            for name in required:
+                temp, target = heaters[name].get_temp(0.)
+                self.assertGreaterEqual(temp, release[name])
+                self.assertEqual(target, release[name])
+                self.assertLess(temp, targets[name])
+
+        def heating(cmd):
+            self.assertEqual(job.sd.recovery_stage, 'heat')
+            self.assertTrue(job.moves)
+            self.assertAlmostEqual(job.pos[2], job.expected_z + 2.)
+            index, temp = cmd.get_int('T', None), cmd.get_float('S')
+            heat.append((index, temp))
+            name = {None: 'heater_bed', 0: 'extruder', 1: 'extruder1'}[index]
+            heaters[name].get_temp.return_value = (temp, temp)
+
+        def move(pos, speed):
+            if not job.moves:
+                # On K600 this is the return from the Z MAX probe.
+                if 'probe' not in job.objects:
+                    check_release()
+                    self.assertGreater(pos[2], job.pos[2])
+                self.assertEqual(pos[:2], job.pos[:2])
+            if abs(pos[2] - job.expected_z) < .001:
+                self.assertEqual(job.sd.recovery_stage, 'position')
+                self.assertEqual(heat, final)
+            job._move(pos, speed)
+
+        job.objects['heaters'].set_temperature.side_effect = start
+        job.objects['toolhead'].move.side_effect = move
+        job.dispatch.register_command('TEMPERATURE_WAIT', None)
+        job.dispatch.register_command('TEMPERATURE_WAIT', wait_nozzle)
+        job.dispatch.gcode_handlers['M109'] = heating
+        job.dispatch.register_command('M190', heating)
+        return check_release
+
     def check_profile(self, path, cfg, model, tool, mode):
         fixture = test_recovery_modes.RecoveryModesTest()
         self.addCleanup(fixture.doCleanups)
@@ -104,6 +178,10 @@ class RecoveryMacrosTest(unittest.TestCase):
             r'^#\*# (e_x_offset|e_z_offset|z_max_position) = ([-.0-9]+)',
             printer.read_text(encoding='utf-8-sig'), re.M))
         dual = model.startswith('K')
+        limits = {name: cfg.getfloat(name, 'min_extrude_temp', fallback=170.)
+                  for name in ('extruder', 'extruder1')}
+        for name, limit in limits.items():
+            job.objects['heaters'].heaters[name].min_extrude_temp = limit
         if dual:
             carriage = job.objects['dual_carriage'] = Mock()
             carriage.get_status.return_value = {'carriage_1': mode}
@@ -124,29 +202,25 @@ class RecoveryMacrosTest(unittest.TestCase):
         self.assertEqual(job.status['homed_axes'], '')
         self.assertFalse(job.moves)
         axes = self.install_homing(job, raw, mesh)
+        check_release = self.install_heating(job, tool, mode, dual)
         if model == 'K600':
             probe = job.objects['probe'] = Mock(zmax_pin='!PE4', zmax_count=0)
             probe.query_zmax.return_value = False
 
             def probe_max(cmd):
+                check_release()
                 self.assertEqual(job.status['homed_axes'], 'z')
                 self.assertEqual(job.pos[2], 0.)
                 self.assertFalse(job.moves)
                 probe.zmax_count += 1
 
             dispatch.register_command('ZMAX_PROBE_CALIBRATE', probe_max)
-        heat = []
-
-        def heating(cmd):
-            self.assertEqual(job.sd.recovery_stage, 'heat')
-            heat.append((cmd.get_int('T', None), cmd.get_float('S')))
-
-        dispatch.gcode_handlers['M109'] = heating
-        dispatch.register_command('M190', heating)
         job.run_gcode(job.recover)
+        job.objects['toolhead'].move.side_effect = job._move
+        for name, limit in limits.items():
+            self.assertEqual(job.objects['heaters'].heaters[name].min_extrude_temp,
+                             limit)
         self.assertEqual(axes, list('XY' if dual else 'YX'))
-        self.assertEqual(heat, [(None, 60.), (0, 220.)]
-                         + ([(1, 215.)] if dual else []))
         position = job.objects['toolhead'].set_position
         declarations = [args[0][2] for args, kwargs in position.call_args_list
                         if kwargs['homing_axes']]

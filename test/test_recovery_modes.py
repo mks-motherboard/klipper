@@ -253,7 +253,8 @@ class RecoveryModesTest(unittest.TestCase):
         job.expected_z = job.store.allVariables['resume_state']['machine_xyz'][2]
         return mesh
 
-    def boot_z_timer(self, script='SET_KINEMATIC_POSITION Z=0'):
+    def boot_z_timer(self, script='SET_KINEMATIC_POSITION Z=0', run_now=True,
+                     name='KINEMATIC_POSITION'):
         from extras.delayed_gcode import DelayedGcode
         from extras.force_move import ForceMove
         job = self.job
@@ -274,13 +275,13 @@ class RecoveryModesTest(unittest.TestCase):
         job.dispatch.register_command('SET_KINEMATIC_POSITION',
                                       force.cmd_SET_KINEMATIC_POSITION)
         job.dispatch.gcode_handlers['G28'] = home_xy
-        job.cfg.get_name.return_value = 'delayed_gcode KINEMATIC_POSITION'
+        job.cfg.get_name.return_value = 'delayed_gcode ' + name
         job.cfg.get.side_effect = {'gcode': script}.get
         job.cfg.getfloat.return_value = .2
         timer = DelayedGcode(job.cfg)
         timer._handle_ready()
         callback, wake = job.sd.reactor.register_timer.call_args[0]
-        if wake != job.sd.reactor.NEVER:
+        if run_now and wake != job.sd.reactor.NEVER:
             callback(wake)
         return timer
 
@@ -298,6 +299,117 @@ class RecoveryModesTest(unittest.TestCase):
         self.assertNotIn('recovery_z_uncertain', self.read_record()['resume_state'])
         self.assertFalse(job.sd.get_status(0.)['recovery_z_uncertain'])
         self.assertEqual(job.sd.file_position, self.data.index(b'M25'))
+
+    def test_startup_templated_zero_and_nozzle_release_layer_eight(self):
+        job = self.job
+        self.mesh_checkpoint(lines=[';LAYER_COUNT:192', ';LAYER:7', 'G1 Z2.05',
+                                    'G1 X97.681 Y119.453 E3'],
+                             points=((.202,) * 3,) * 3)
+        job._macro('BOOT_AXES', 'G90\nSET_KINEMATIC_POSITION Z={0}')
+        job.run_gcode('G91')
+        self.boot_z_timer('BOOT_AXES', name='BOOT_SETUP')
+        self.assertTrue(job.move.absolute_coord)
+        self.assertEqual(job.status['homed_axes'], '')
+        self.assertIsNone(job.sd.recovery_boot_timer)
+        heater = job.objects['heaters'].heaters['extruder']
+        heater.get_temp.return_value = (20., 0.)
+        heater.min_extrude_temp = 165.
+        def move(pos, speed):
+            if not job.moves:
+                self.assertEqual(job.sd.recovery_stage, 'lift')
+                self.assertEqual(heater.get_temp(0.), (165., 165.))
+                self.assertAlmostEqual(pos[2], 4.252)
+                self.assertTrue(self.read_record()['resume_state']['recovery_z_uncertain'])
+            job._move(pos, speed)
+        job.objects['toolhead'].move.side_effect = move
+        job.run_gcode(job.recover)
+        self.assertAlmostEqual(job.pos[2], 2.252)
+        self.assertAlmostEqual(job.move.get_status(0.)['gcode_position'].z, 2.05)
+        self.assertEqual(job.pos[:2], [97.681, 119.453])
+        self.assertEqual(job.sd.print_stats.get_status(0.)['info'],
+                         {'current_layer': 8, 'total_layer': 192})
+        self.assertEqual(heater.get_temp(0.), (220., 220.))
+        self.assertEqual(job.sd.file_position, self.data.index(b'M25'))
+
+    def test_boot_timer_cannot_zero_successful_recovery(self):
+        job = self.job
+        self.mesh_checkpoint()
+        timer = self.boot_z_timer('G90\nSET_KINEMATIC_POSITION Z=0', run_now=False)
+        job.run_gcode(job.recover)
+        restored = list(job.pos)
+        timer._gcode_timer_event(1.)
+        self.assertEqual(job.pos, restored)
+        self.assertEqual(job.objects['toolhead'].set_position.call_count, 1)
+        self.assertIsNone(job.sd.recovery_boot_timer)
+
+    def test_no_motion_until_sensor_reaches_release_temperature(self):
+        from extras.heaters import PrinterHeaters
+        job = self.job
+        self.mesh_checkpoint()
+        self.boot_z_timer()
+        manager = PrinterHeaters.__new__(PrinterHeaters)
+        manager.printer = job.sd.printer
+        manager.heaters = job.objects['heaters'].heaters
+        manager.available_sensors = ['extruder']
+        manager.gcode_id_to_sensor = {}
+        manager.has_started = True
+        job.dispatch.register_command('TEMPERATURE_WAIT', None)
+        job.dispatch.register_command('TEMPERATURE_WAIT', manager.cmd_TEMPERATURE_WAIT)
+        heater = manager.heaters['extruder']
+        heater.get_temp.return_value = (20., 0.)
+        samples = [140., 169.9, 170.]
+        def heat(eventtime):
+            self.assertEqual(job.sd.recovery_stage, 'nozzle')
+            self.assertEqual(heater.get_temp(0.)[1], 170.)
+            self.assertFalse(job.moves)
+            job.objects['toolhead'].set_position.assert_not_called()
+            self.assertFalse(job.store.recovery_z_uncertain())
+            heater.get_temp.return_value = (samples.pop(0), 170.)
+            return eventtime
+        job.sd.reactor.pause.side_effect = heat
+        job.run_gcode(job.recover)
+        self.assertFalse(samples)
+        self.assertEqual(heater.get_temp(0.), (220., 220.))
+        self.assertTrue(job.sd.is_active())
+
+    def test_preheat_failure_keeps_original_checkpoint_and_allows_retry(self):
+        job = self.job
+        self.mesh_checkpoint()
+        self.boot_z_timer()
+        saved = self.read_record()
+        heater = job.objects['heaters'].heaters['extruder']
+        heater.get_temp.return_value = (20., 0.)
+        heater.min_extrude_temp = 10.
+        job.dispatch.register_command('TEMPERATURE_WAIT', None)
+        def cold(cmd):
+            self.assertEqual(cmd.get_float('MINIMUM'), 170.)
+            heater.get_temp.return_value = (169.9, 170.)
+        job.dispatch.register_command('TEMPERATURE_WAIT', cold)
+        with self.assertRaisesRegex(test_power_recovery.CommandError, 'below minimum'):
+            job.run_gcode(job.recover)
+        job.objects['heaters'].turn_off_all_heaters.assert_called_once()
+        job.objects['toolhead'].set_position.assert_not_called()
+        self.assertFalse(job.moves)
+        self.assertFalse(job.sd.is_active())
+        self.assertEqual(saved, self.read_record())
+        job.dispatch.register_command('TEMPERATURE_WAIT', None)
+        job.dispatch.register_command('TEMPERATURE_WAIT', job._temperature_wait)
+        job.run_gcode(job.recover)
+        self.assertTrue(job.sd.is_active())
+        self.assertEqual(heater.min_extrude_temp, 10.)
+        self.assertAlmostEqual(job.pos[2], 8.255)
+
+    def test_saved_target_lower_than_release_never_starts_heat_or_motion(self):
+        job = self.job
+        self.mesh_checkpoint()
+        self.boot_z_timer()
+        job.store.allVariables['resume_state']['e1_temp'] = 150.
+        with self.assertRaisesRegex(test_power_recovery.CommandError, 'below minimum'):
+            job.run_gcode(job.recover)
+        job.objects['heaters'].set_temperature.assert_not_called()
+        job.objects['toolhead'].set_position.assert_not_called()
+        self.assertFalse(job.moves)
+        self.assertFalse(job.store.recovery_z_uncertain())
 
     def test_normal_startup_z_timer(self):
         self.boot_z_timer()

@@ -46,7 +46,9 @@ class PowerRecoveryTest(unittest.TestCase):
         heaters.heaters = {}
         for name, target in [('extruder', 220), ('extruder1', 215), ('heater_bed', 60)]:
             heater = heaters.heaters[name] = Mock(min_temp=0., max_temp=300.)
+            heater.min_extrude_temp = 170.
             heater.get_temp.return_value = (20., target)
+        heaters.set_temperature.side_effect = self._set_temperature
         self.dispatch = objs['gcode'] = GCodeDispatch(printer)
         self.run_gcode = self.dispatch.run_script
         objs['gcode_macro'] = PrinterGCodeMacro(cfg)
@@ -69,12 +71,27 @@ class PowerRecoveryTest(unittest.TestCase):
         """)
         self.dispatch.register_command('SET_KINEMATIC_POSITION', self._set_z)
         self.dispatch.register_command('G28', self._home_xy)
-        self.dispatch.register_command('M109', lambda cmd: None)
+        self.dispatch.register_command('M109', self._wait_for_print_temp)
+        self.dispatch.register_command('TEMPERATURE_WAIT', self._temperature_wait)
         self.dispatch.register_command('SAVE_LOCATION', lambda cmd: None)
         self.dispatch._handle_ready()
         self.move._handle_ready()
         self.start = 'SDCARD_PRINT_FILE FILENAME="%s"' % self.file.name
         self.recover = 'SDCARD_RECOVER_FILE FILEHEX=' + self.file.name.encode().hex()
+
+    def _set_temperature(self, heater, target, wait=False):
+        current, _ = heater.get_temp(0.)
+        heater.get_temp.return_value = (current, target)
+
+    def _wait_for_print_temp(self, cmd):
+        name = 'extruder1' if cmd.get_int('T', 0) else 'extruder'
+        target = cmd.get_float('S')
+        self.objects['heaters'].heaters[name].get_temp.return_value = (target, target)
+
+    def _temperature_wait(self, cmd):
+        heater = self.objects['heaters'].heaters[cmd.get('SENSOR')]
+        current, target = heater.get_temp(0.)
+        heater.get_temp.return_value = (max(current, cmd.get_float('MINIMUM')), target)
 
     def _macro(self, name, script):
         cfg = self.cfg
