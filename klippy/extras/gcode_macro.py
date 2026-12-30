@@ -249,6 +249,9 @@ class GCodeMacro:
                                      cmd) for cmd in commands[1:]):
                 raise gcmd.error("Unsupported direct Z recovery sequence")
             lines[1:1] = ["G91", "G1 Z2 F300", "G90"]
+        # Validate the entire sequence before enabling heat. Neither setting
+        # machine coordinates nor probing/lifting is allowed during preheat.
+        sd.preheat_recovery_nozzles(gcmd)
         for index, line in enumerate(lines):
             if sd.recovery_cancelled or self.printer.is_shutdown():
                 raise gcmd.error("Power recovery interrupted")
@@ -260,13 +263,19 @@ class GCodeMacro:
                 clearance = z if self.requires_zmax else z + 2.
                 if not abs(toolhead.get_position()[2] - clearance) <= .001:
                     raise gcmd.error("Recovery XYZ mismatch: unexpected Z clearance")
+            z_move = cmd in ('G0', 'G1') and 'Z' in line.upper()
             if cmd in ('M109', 'M190', 'TEMPERATURE_WAIT'):
                 sd.recovery_stage = 'heat'
-            elif cmd in ('G28', 'ZMAX_PROBE_CALIBRATE'):
+            elif cmd == 'G28':
                 sd.recovery_stage = 'home'
+            elif cmd == 'ZMAX_PROBE_CALIBRATE' or z_move:
+                # K600 probes upward, then moves down to XY clearance.
+                sd.recovery_stage = 'position' if self.requires_zmax and z_move else 'lift'
             else:
                 sd.recovery_stage = 'prepare'
             self.gcode.run_script_from_command(line)
+            if z_move or cmd == 'ZMAX_PROBE_CALIBRATE':
+                toolhead.wait_moves()
             if self.requires_zmax and cmd == 'ZMAX_PROBE_CALIBRATE':
                 if probe.zmax_count == before:
                     raise gcmd.error("Recovery incomplete: check Z MAX and homing")

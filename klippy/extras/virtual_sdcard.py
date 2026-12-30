@@ -443,6 +443,47 @@ class VirtualSD:
                 raise gcmd.error("Invalid recovery value: " + key)
             variables[key] = value
         return variables
+    def preheat_recovery_nozzles(self, gcmd):
+        # Heat only the nozzle(s) in contact with the part. Leave the original
+        # M109 commands in the macro to wait for printing temperature later.
+        state = self.save_variables.allVariables['resume_state']
+        heaters = self.printer.lookup_object('heaters')
+        required = []
+        for key in ('e1_temp', 'e2_temp'):
+            name = RECOVERY_HEATERS[key]
+            if state['print_mode'] == 'PRIMARY_MODE' and name != state['extruder']:
+                continue
+            heater = heaters.heaters.get(name)
+            if heater is None:
+                raise gcmd.error("Invalid recovery nozzle temperature")
+            minimum = heater.min_extrude_temp
+            # Some K400 T1 profiles permit cold extrusion at 10 C. Apply
+            # the normal Klipper default only for release after power loss.
+            if 0. <= minimum <= 10.:
+                minimum = 170.
+            if not 0. < minimum <= heater.max_temp:
+                raise gcmd.error("Invalid recovery nozzle temperature")
+            target = state.get(key, 0.)
+            if not minimum <= target <= heater.max_temp:
+                raise gcmd.error("Recovery nozzle temperature below minimum")
+            required.append((name, heater, target, minimum))
+        self.recovery_stage = 'nozzle'
+        for name, heater, target, minimum in required:
+            heaters.set_temperature(heater, minimum)
+            logging.info("Recovery %s: release at %.1f, print at %.1f",
+                         name, minimum, target)
+        for name, heater, target, minimum in required:
+            self.gcode.run_script_from_command(
+                "TEMPERATURE_WAIT SENSOR=%s MINIMUM=%s" % (name, minimum))
+            if self.recovery_cancelled or self.printer.is_shutdown():
+                raise gcmd.error("Power recovery interrupted")
+        # Check all tools again after the last one is ready. An earlier tool
+        # could have cooled or been switched off during a dual-nozzle wait.
+        now = self.reactor.monotonic()
+        for name, heater, target, minimum in required:
+            current, requested = heater.get_temp(now)
+            if not (current >= minimum and requested >= minimum):
+                raise gcmd.error("Recovery nozzle temperature below minimum")
     def _prepare_resume_mesh(self, gcmd, state):
         xyz = state.get('machine_xyz')
         if xyz is None:
