@@ -3,7 +3,7 @@
 # Copyright (C) 2018-2021  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import traceback, logging, ast, copy, json
+import traceback, logging, ast, copy, json, re
 import jinja2
 
 
@@ -185,6 +185,32 @@ class GCodeMacro:
         v = dict(self.variables)
         v[variable] = literal
         self.variables = v
+    def _prepare_auto_recovery(self, gcmd, lines, commands, variables):
+        home = commands.index('G28 X Y')
+        # The P260/P300 X branch moves to X0 Y0 before the Y branch
+        # homes Y. Run the same override in the safe order.
+        config = self.printer.lookup_object('configfile', None)
+        if config is not None:
+            raw = config.get_status(self.printer.get_reactor().monotonic())['config']
+            override = raw.get('homing_override', {}).get('gcode', '')
+            if re.search(r'(?im)^\s*G0\s+X0\s+Y0\b', override):
+                lines[home:home+1] = ['G28 Y', 'G28 X']
+        # Older K600 macros end at homing. Older K400 macros only
+        # select copy/mirror when print_stats is already printing.
+        if self.dual_temperature:
+            tool = 'T%d' % (variables['current_extruder'] - 1)
+            mode = variables['print_mode']
+            if tool == 'T1' and tool not in commands[home+1:]:
+                lines.extend(['RECORD_GCODE_STATE', tool])
+            if mode in ('COPY_MODE', 'MIRROR_MODE'):
+                activate = 'ACTIVATE_' + mode
+                if activate not in commands[home+1:]:
+                    lines.append(activate)
+            for cmd in lines:
+                if (cmd in ('T0', 'T1', 'ACTIVATE_COPY_MODE',
+                            'ACTIVATE_MIRROR_MODE')
+                        and cmd not in self.gcode.gcode_handlers):
+                    raise gcmd.error("Recovery tool or carriage mode mismatch")
     def _run_recovery(self, gcmd, context):
         # Check the rendered macro before executing any moves. K400 profiles
         # may heat between the declared Z and XY homing.
@@ -194,24 +220,46 @@ class GCodeMacro:
         commands = [' '.join(line.upper().split()) for line in lines]
         if 'G28 X Y' not in commands[1:]:
             raise gcmd.error("Missing XY homing in recovery sequence")
+        store = self.printer.lookup_object('save_variables')
+        sd = self.printer.lookup_object('virtual_sdcard')
+        auto = store.allVariables['resume_state'].get('source') == 'auto'
+        toolhead = self.printer.lookup_object('toolhead')
+        if auto:
+            self._prepare_auto_recovery(gcmd, lines, commands, store.pending)
+        z = float(store.pending['power_resume_z'])
         if self.requires_zmax:
             # The early K600 macro assigned a fictitious 50 mm and blindly
             # travelled to zero before probing. Start the probe in place.
             if commands[:3] == ['SET_KINEMATIC_POSITION Z=50', 'G1 Z0 F2000',
                                 'ZMAX_PROBE_CALIBRATE']:
-                lines[:2] = ['SET_KINEMATIC_POSITION Z=0']
+                del lines[:2]
             elif commands[0] != 'ZMAX_PROBE_CALIBRATE':
                 raise gcmd.error("Unsupported Z MAX recovery sequence")
+            probe = self.printer.lookup_object('probe')
+            before = probe.zmax_count
+            status = toolhead.get_status(self.printer.get_reactor().monotonic())
+            if 'z' not in status['homed_axes']:
+                # Do not depend on the startup timer running before the probe.
+                lines.insert(0, 'SET_KINEMATIC_POSITION Z=0')
         else:
             # Declare physical Z, then lift before traversing the print.
-            store = self.printer.lookup_object('save_variables')
-            z = float(store.pending['power_resume_z'])
             if commands[0] != ('SET_KINEMATIC_POSITION Z=%s' % z).upper():
                 raise gcmd.error("Unsupported direct Z recovery sequence")
+            if auto and any(re.match(r'(?:G0*[01](?![\d.])|SET_KINEMATIC_POSITION\b).*Z',
+                                     cmd) for cmd in commands[1:]):
+                raise gcmd.error("Unsupported direct Z recovery sequence")
             lines[1:1] = ["G91", "G1 Z2 F300", "G90"]
-        sd = self.printer.lookup_object('virtual_sdcard')
-        for line in lines:
+        for index, line in enumerate(lines):
+            if sd.recovery_cancelled or self.printer.is_shutdown():
+                raise gcmd.error("Power recovery interrupted")
+            if auto and not self.requires_zmax and index == 1:
+                # Fail closed before issuing the first physical Z move.
+                store.set_recovery_z_uncertain(True)
             cmd = line.split()[0].upper()
+            if auto and cmd == 'G28':
+                clearance = z if self.requires_zmax else z + 2.
+                if not abs(toolhead.get_position()[2] - clearance) <= .001:
+                    raise gcmd.error("Recovery XYZ mismatch: unexpected Z clearance")
             if cmd in ('M109', 'M190', 'TEMPERATURE_WAIT'):
                 sd.recovery_stage = 'heat'
             elif cmd in ('G28', 'ZMAX_PROBE_CALIBRATE'):
@@ -219,6 +267,14 @@ class GCodeMacro:
             else:
                 sd.recovery_stage = 'prepare'
             self.gcode.run_script_from_command(line)
+            if self.requires_zmax and cmd == 'ZMAX_PROBE_CALIBRATE':
+                if probe.zmax_count == before:
+                    raise gcmd.error("Recovery incomplete: check Z MAX and homing")
+            if auto and self.requires_zmax and cmd == 'SET_KINEMATIC_POSITION':
+                # The Z MAX return command uses an absolute machine height,
+                # independent of any G92 or previous tool's origin.
+                self.gcode.run_script_from_command(
+                    "G92 Z%s" % toolhead.get_position()[2])
     def cmd(self, gcmd):
         if self.in_script:
             raise gcmd.error("Macro %s called recursively" % (self.alias,))

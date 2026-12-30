@@ -279,7 +279,7 @@ class GCodeMove:
             if not status['axis_minimum'][i] <= value <= maximum:
                 raise self.printer.command_error(
                     "Recovery position or Z clearance outside axis limits")
-    def restore_recovery_state(self, state):
+    def restore_recovery_state(self, state, machine_xyz=None):
         toolhead = self.printer.lookup_object('toolhead')
         status = toolhead.get_status(self.printer.get_reactor().monotonic())
         self.validate_recovery_state(state, status)
@@ -287,22 +287,41 @@ class GCodeMove:
             raise self.printer.command_error("Recovery axes not homed")
         sd = self.printer.lookup_object('virtual_sdcard')
         target = state['last_position']
-        # Use transformed coordinates, independent of the recovery macro's
-        # G90/G91, G92 and tool offsets. Never drive the extruder on travel.
-        pos = list(self.position_with_transform())
+        # A mesh is different at the park and print positions. Keep the
+        # verified lift fixed in machine coordinates until XY is back, then
+        # lower once. The legacy LOG_Z path has no machine coordinates.
+        mesh = self.printer.lookup_object('bed_mesh', None)
+        raw = (machine_xyz is not None and
+               (self.move_transform is None or self.move_transform is mesh))
+        if raw:
+            pos = list(toolhead.get_position())
+            travel = toolhead.move
+            if not abs(pos[2] - (machine_xyz[2] + 2.)) <= .001:
+                raise self.printer.command_error(
+                    "Recovery XYZ mismatch: unexpected Z clearance")
+        else:
+            pos = list(self.position_with_transform())
+            travel = self.move_with_transform
         def move_axis(axis, value, speed):
             if sd.recovery_cancelled or self.printer.is_shutdown():
                 raise self.printer.command_error("Recovery interrupted")
             if pos[axis] != value:
                 pos[axis] = value
-                self.move_with_transform(list(pos), speed)
+                travel(list(pos), speed)
                 toolhead.wait_moves()
-        move_axis(2, max(pos[2], target[2] + 2.), 5.)
+        if not raw:
+            move_axis(2, max(pos[2], target[2] + 2.), 5.)
         # Traverse X at the lower Y, clear of the narrow rear travel area.
         move_axis(1, min(pos[1], target[1]), 30.)
         move_axis(0, target[0], 30.)
         move_axis(1, target[1], 30.)
-        move_axis(2, target[2], 5.)
+        move_axis(2, machine_xyz[2] if raw else target[2], 5.)
+        if raw:
+            # Refresh the transform's cached position for the first SD move.
+            pos = list(self.position_with_transform())
+            if any(not abs(pos[i] - target[i]) <= .001 for i in range(3)):
+                raise self.printer.command_error(
+                    "Recovery XYZ mismatch: check bed mesh and offsets")
         self.last_position = pos
         self.base_position = list(state['base_position'])
         # Rebase E on the live extruder, retaining the slicer's logical E.
@@ -356,6 +375,11 @@ class GCodeMove:
         record_state = gcmd.get_int('MOVE', 0)
         if record_state:
             self.record_state = record_state
+            sd = self.printer.lookup_object('virtual_sdcard', None)
+            if sd is not None and sd.recovering:
+                # Tool selection changes base_position. Replaying the recorded
+                # machine Z as G-code Z here would apply that offset twice.
+                return
             gcode.run_script_from_command("G1 F1000 Z%.4f" % (self.record_position[2]))
         else:
             if self.record_state == record_state:

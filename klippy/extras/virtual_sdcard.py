@@ -407,7 +407,7 @@ class VirtualSD:
         movement = state['movement']
         self.print_stats.gcode_move.validate_recovery_state(movement, status)
         xyz = state.get('machine_xyz')
-        if xyz is not None:
+        if state.get('source') == 'auto' or xyz is not None:
             if (not isinstance(xyz, list) or len(xyz) != 3
                     or any(type(v) not in (float, int)
                            or not status['axis_minimum'][i] <= v <=
@@ -427,7 +427,7 @@ class VirtualSD:
         # a real lift immediately after SET_KINEMATIC_POSITION.
         z = movement['last_position'][2]
         if xyz is not None:
-            z = max(z, xyz[2]) if macro.requires_zmax else xyz[2]
+            z = xyz[2]
         variables = {'current_extruder': 1 if tool == 'extruder' else 2,
                      'print_mode': mode,
                      'power_resume_z': z + 2. if macro.requires_zmax else z}
@@ -458,8 +458,14 @@ class VirtualSD:
         if 'bed_mesh' in state:
             if mesh is not None and mesh.z_mesh is not None:
                 raise gcmd.error("Recovery bed mesh profile changed")
-        elif (mesh is not None and mesh.z_mesh is None
-              and abs(target[2] - xyz[2]) > .001):
+        elif mesh is not None and mesh.z_mesh is not None:
+            # Legacy auto checkpoint and a profile already loaded on boot.
+            # Verify it before temporarily suspending it for raw travel.
+            recorded = mesh.recovery_profile()
+            candidate = mesh.prepare_recovery(recorded)
+            self._check_resume_transform(gcmd, state, candidate)
+            return recorded
+        elif mesh is not None and abs(target[2] - xyz[2]) > .001:
             # Older MKS records have no profile ID. Only accept the sole
             # default profile explicitly loaded by the full homing macro.
             config = self.printer.lookup_object('configfile')
@@ -489,9 +495,7 @@ class VirtualSD:
         mesh = self.printer.lookup_object('bed_mesh', None)
         transform = self.print_stats.gcode_move.move_transform
         if transform is not None and transform is not mesh:
-            if candidate is not None:
-                raise gcmd.error("Unsupported recovery mesh transform")
-            return
+            raise gcmd.error("Unsupported recovery mesh transform")
         if mesh is not None and transform is mesh:
             active = candidate if candidate is not None else mesh.z_mesh
             target[2] = mesh.recovery_z(active, target)
@@ -551,16 +555,19 @@ class VirtualSD:
             raise gcmd.error("Unsupported Z recovery macro")
         elif (state.get('machine_xyz') is not None and 'z' in status['homed_axes']
               and 'position' in status
-              and abs(status['position'][2] - variables['power_resume_z']) > .001):
+              and not abs(status['position'][2] - variables['power_resume_z']) <= .001):
             # A previous attempt may have already lifted the nozzle. Never
             # relabel an already known Z as the original checkpoint height.
-            raise gcmd.error("Recovery XYZ mismatch: Z already moved")
+            raise gcmd.error("Recovery XYZ mismatch: Z already moved "
+                             "(current=%.3f saved=%.3f)"
+                             % (status['position'][2], variables['power_resume_z']))
         path = os.path.join(self.sdcard_dirname, name)
         self.recovery_cancelled = False
         self.recovery_stage = 'prepare'
         self.recovering = True
         f = None
         restoring = False
+        suspended_mesh = None
         try:
             if not os.path.isfile(path):
                 raise gcmd.error("Recovery file not found")
@@ -570,6 +577,12 @@ class VirtualSD:
             before = probe.zmax_count if macro.requires_zmax else None
             modified = os.fstat(f.fileno()).st_mtime_ns
             restoring = True
+            # A profile already active at boot would also transform the
+            # initial lift, probing and tool parking. Use machine Z throughout.
+            mesh = self.printer.lookup_object('bed_mesh', None)
+            if profile is not None and mesh.z_mesh is not None:
+                suspended_mesh = mesh.z_mesh
+                mesh.set_mesh(None)
             # Tool changes in the macro must not overwrite the checkpoint.
             with store.transaction(discard=True):
                 store.pending.update(variables)
@@ -587,18 +600,18 @@ class VirtualSD:
                     or self._print_mode(now) != state['print_mode']):
                 raise gcmd.error("Recovery tool or carriage mode mismatch")
             if profile is not None:
-                mesh = self.printer.lookup_object('bed_mesh')
                 candidate = mesh.prepare_recovery(profile)
-                mesh.pmgr.current_profile = profile['name']
                 mesh.set_mesh(candidate)
+                suspended_mesh = None
+                mesh.pmgr.current_profile = profile['name']
                 logging.info("Restored recovery mesh %s", profile['name'])
             self._check_resume_transform(gcmd, state)
             self.recovery_stage = 'position'
-            self.print_stats.gcode_move.restore_recovery_state(state['movement'])
+            xyz = state.get('machine_xyz')
+            self.print_stats.gcode_move.restore_recovery_state(state['movement'], xyz)
             toolhead.wait_moves()
             if self.recovery_cancelled or self.printer.is_shutdown():
                 raise gcmd.error("Power recovery interrupted")
-            xyz = state.get('machine_xyz')
             if xyz is not None:
                 actual = toolhead.get_position()
                 if any(not abs(actual[i] - xyz[i]) <= .001 for i in range(3)):
@@ -647,6 +660,8 @@ class VirtualSD:
                 f.close()
             if self.recovery_cancelled:
                 self._finish_job()
+            if suspended_mesh is not None:
+                mesh.set_mesh(suspended_mesh)
     cmd_SDCARD_RESET_FILE_help = "Clears a loaded SD File. Stops the print "\
         "if necessary"
     def cmd_SDCARD_RESET_FILE(self, gcmd):
