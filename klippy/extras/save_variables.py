@@ -102,8 +102,11 @@ class SaveVariables:
                 except OSError:
                     raise self.printer.command_error("Cannot read SD file metadata")
                 if (newvars.get('was_interrupted') is True
-                        and changes['byte'] == sd.file_position
-                        and 0 < sd.file_position < sd.file_size
+                        and ((snapshot is None and changes['byte'] == sd.file_position)
+                             or (snapshot is not None and sd.checkpoint_mode == 'auto'
+                                 and snapshot['byte'] == changes['byte']
+                                 and snapshot['filename'] == newvars['filename']))
+                        and 0 < changes['byte'] < sd.file_size
                         and sd.is_active() and not sd.must_pause_work):
                     if snapshot is None:
                         snapshot = sd.snapshot_recovery(newvars)

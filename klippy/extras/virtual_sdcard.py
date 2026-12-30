@@ -34,6 +34,7 @@ class VirtualSD:
         self.must_pause_work = self.cmd_from_sd = False
         self.next_file_position = 0
         self.work_timer = None
+        self.checkpoint_serial = self.committed_serial = 0
         self.recovering = self.recovery_cancelled = False
         self.recovery_stage = None
         self.legacy_recovery = False
@@ -149,6 +150,9 @@ class VirtualSD:
         if (self.file_position and self.checkpoint_mode == 'LOG_Z'
                 and self.save_variables.was_interrupted):
             self._update_log_timer(CHECKPOINT_INTERVAL)
+        if self.must_pause_work and self.checkpoint_mode == 'auto':
+            # A pause invalidates any pending callbacks from the old worker.
+            self.next_checkpoint = self.retry_checkpoint = 0.
         self.must_pause_work = False
         self.work_timer = self.reactor.register_timer(
             self.work_handler, self.reactor.NOW)
@@ -240,6 +244,8 @@ class VirtualSD:
                  'filename': os.path.relpath(self.current_file.name,
                                              self.sdcard_dirname)}
         state = saved['resume_state'] = self.snapshot_recovery(saved, 'auto')
+        toolhead = self.printer.lookup_object('toolhead')
+        state['machine_xyz'] = list(toolhead.get_position()[:3])
         macro = self.printer.lookup_object('gcode_macro RESUME_INTERRUPTED')
         try:
             values = self._recovery_variables(self.gcode, saved, status, macro)
@@ -255,7 +261,36 @@ class VirtualSD:
             if target <= 0. or target < heaters[name].min_extrude_temp:
                 return
         saved['power_resume_z'] = move.get_status(now)['gcode_position'].z
-        self.save_variables.save_checkpoint(saved)
+        self.checkpoint_serial += 1
+        serial = self.checkpoint_serial
+        worker, stream = self.work_timer, self.current_file
+        mtime = os.fstat(stream.fileno()).st_mtime_ns
+        # Lookahead assigns the end time only when this move is flushed.
+        # Never perform disk I/O in the trajectory planner or drain the queue.
+        def scheduled(end_time):
+            def commit(eventtime):
+                if (self.work_timer is not worker or self.current_file is not stream
+                        or self.checkpoint_mode != 'auto' or not self.can_checkpoint()
+                        or serial <= self.committed_serial):
+                    return self.reactor.NEVER
+                try:
+                    clock = toolhead.get_status(eventtime)['estimated_print_time']
+                    if end_time > clock:
+                        wake = eventtime + max(.001, end_time - clock)
+                        self.reactor.register_callback(commit, wake)
+                        return
+                    if self.save_variables.pending is not None:
+                        self.reactor.register_callback(commit, eventtime + .05)
+                        return
+                    if os.fstat(stream.fileno()).st_mtime_ns != mtime:
+                        return self.reactor.NEVER
+                    self.save_variables.save_checkpoint(saved)
+                    self.committed_serial = serial
+                except Exception:
+                    logging.exception("Unable to commit automatic SD checkpoint")
+                return self.reactor.NEVER
+            self.reactor.register_callback(commit)
+        toolhead.register_lookahead_callback(scheduled)
         self.checkpoint_z = pos[2]
         self.checkpoint_layer = layer
         self.retry_checkpoint = 0.
@@ -690,6 +725,7 @@ class VirtualSD:
                     break
                 lines = []
                 partial_input = ""
+                before = None
             # No yield between successful dispatch, offset update and snapshot.
             # A checkpoint failure must not become a fatal SD print error.
             if before is not None:
