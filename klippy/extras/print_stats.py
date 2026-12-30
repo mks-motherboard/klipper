@@ -4,9 +4,11 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import collections
+
 class PrintStats:
     def __init__(self, config):
-        printer = config.get_printer()
+        self.printer = printer = config.get_printer()
         self.gcode_move = printer.load_object(config, 'gcode_move')
         self.reactor = printer.get_reactor()
         self.reset()
@@ -64,6 +66,46 @@ class PrintStats:
             self.init_duration = self.total_duration - \
                 self.prev_pause_duration
         self.print_start_time = None
+    def stage_layer(self, current=None, explicit=False):
+        # A slicer may emit both a change marker and a numbered layer
+        # before the same move. Prefer the explicit command for this layer.
+        if not explicit and self.pending_explicit:
+            return
+        if current is None:
+            if self.pending_layer is not None:
+                return
+            current = (self.info_current_layer or 0) + 1
+        self.pending_layer = current
+        self.pending_explicit = explicit
+    def commit_layer(self):
+        if self.pending_layer is None:
+            return
+        current = self.pending_layer
+        if self.info_total_layer is not None and current > self.info_total_layer:
+            current = self.info_total_layer if self.pending_explicit else None
+        if current != self.info_current_layer:
+            # Lookahead can read several layers ahead. Snapshots need the
+            # queued layer, while the screen needs the last completed one.
+            self._reported_layer(self.reactor.monotonic())
+            step = [self.info_current_layer, None]
+            def scheduled(end_time):
+                step[1] = end_time
+            self.printer.lookup_object('toolhead').register_lookahead_callback(scheduled)
+            self.layer_queue.append(step)
+        self.info_current_layer = current
+        self.explicit_layer = self.pending_explicit
+        self.pending_layer = None
+        self.pending_explicit = False
+    def _reported_layer(self, eventtime):
+        if self.layer_queue:
+            toolhead = self.printer.lookup_object('toolhead')
+            clock = toolhead.get_status(eventtime)['estimated_print_time']
+            while self.layer_queue:
+                previous, end_time = self.layer_queue[0]
+                if end_time is None or end_time > clock:
+                    return previous
+                self.layer_queue.popleft()
+        return self.info_current_layer
     cmd_SET_PRINT_STATS_INFO_help = "Pass slicer info like layer act and " \
                                     "total to klipper"
     def cmd_SET_PRINT_STATS_INFO(self, gcmd):
@@ -71,17 +113,25 @@ class PrintStats:
                                    minval=0)
         current_layer = gcmd.get_int("CURRENT_LAYER", self.info_current_layer, \
                                      minval=0)
-        if gcmd.get('CURRENT_LAYER', None) is not None:
-            self.explicit_layer = True
         if total_layer == 0:
-            self.explicit_layer = False
-            self.info_total_layer = None
-            self.info_current_layer = None
-        elif total_layer != self.info_total_layer:
+            self._reset_layers()
+            return
+        if total_layer != self.info_total_layer:
             self.info_total_layer = total_layer
-            self.info_current_layer = 0
+            if self.info_current_layer is None:
+                self.info_current_layer = 0
 
-        if total_layer != 0 and current_layer is not None:
+        if gcmd.get('CURRENT_LAYER', None) is not None:
+            sd = self.printer.lookup_object('virtual_sdcard', None)
+            if (sd is not None and sd.checkpoint_mode == 'auto'
+                    and sd.is_cmd_from_sd()):
+                self.stage_layer(current_layer, explicit=True)
+                return
+            self.pending_layer = None
+            self.pending_explicit = False
+            self.layer_queue.clear()
+            self.explicit_layer = True
+        if current_layer is not None:
             self.info_current_layer = min(current_layer, total_layer) \
                 if total_layer is not None else current_layer
     def reset(self):
@@ -91,6 +141,11 @@ class PrintStats:
         self.filament_used = self.total_duration = 0.
         self.print_start_time = self.last_pause_time = None
         self.init_duration = 0.
+        self._reset_layers()
+    def _reset_layers(self):
+        self.layer_queue = collections.deque()
+        self.pending_layer = None
+        self.pending_explicit = False
         self.explicit_layer = False
         self.info_total_layer = None
         self.info_current_layer = None
@@ -116,7 +171,7 @@ class PrintStats:
             'state': self.state,
             'message': self.error_message,
             'info': {'total_layer': self.info_total_layer,
-                     'current_layer': self.info_current_layer}
+                     'current_layer': self._reported_layer(eventtime)}
         }
 
 def load_config(config):

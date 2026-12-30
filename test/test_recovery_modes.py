@@ -150,23 +150,29 @@ class RecoveryModesTest(unittest.TestCase):
     def test_mcu_lags_file_and_delayed_callback_cannot_rollback(self):
         job = self.job
         callbacks = []
-        ends = iter([2., 4.])
+        # Layer reporting and saving subscribe to the same move boundary.
+        ends = iter([2., 2., 4., 4.])
         job.objects['toolhead'].register_lookahead_callback.side_effect = lambda cb: cb(next(ends))
         job.sd.reactor.register_callback.side_effect = lambda cb, when=0.: callbacks.append((cb, when))
 
         def advance(cmd):
+            def visible_layer():
+                return job.sd.print_stats.get_status(0.)['info']['current_layer']
+            self.assertIsNone(visible_layer())
             first = callbacks.pop(0)[0]
             first(0.)
             self.assertNotIn('resume_state', self.read_record())
             self.assertEqual(callbacks[-1][1], 2.)
             job.status['estimated_print_time'] = 2.
             callbacks.pop()[0](2.)
+            self.assertEqual(visible_layer(), 1)
             saved = self.read_record()
             self.assert_checkpoint(saved, self.data.index(b';LAYER:1'), 10)
             self.assertEqual(saved['resume_state']['current_layer'], 1)
             self.assertEqual(saved['resume_state']['machine_xyz'], [10., 2., .2])
             job.status['estimated_print_time'] = 4.
             callbacks.pop()[0](4.)
+            self.assertEqual(visible_layer(), 2)
             first(4.)
             self.assert_checkpoint(self.read_record(), self.data.index(b'TEST_MCU'), 12)
 

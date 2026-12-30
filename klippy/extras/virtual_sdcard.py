@@ -11,9 +11,12 @@ CHECKPOINT_INTERVAL = 30.
 LOG_Z_CMD = re.compile(br'^[ \t]*(?:N\d+[ \t]*)?LOG_Z(?=[ \t;#*\r\n])',
                        re.I | re.M)
 PRINT_MOVE = re.compile(r'^\s*(?:N\d+\s*)?G0*[0123](?![\d.])', re.I)
+LAYER_TOTAL = re.compile(
+    r'^[ \t]*;[ \t]*(?:LAYER_COUNT|total[ \t]+layers?[ \t]+(?:count|number))'
+    r'[ \t]*[:=][ \t]*(\d{1,9})[ \t\r]*$', re.I | re.M)
 LAYER_COMMENT = re.compile(
-    r'^\s*;\s*(?:LAYER_COUNT:\s*(\d{1,9})\b|LAYER:\s*(-?\d{1,9})\b|'
-    r'(?:LAYER_CHANGE|CHANGE_LAYER)\b)', re.I)
+    r'^\s*;\s*(?:LAYER:\s*(-?\d{1,9})|LAYER_CHANGE|CHANGE_LAYER|'
+    r'layer\s+num/total_layer_count\s*:\s*(\d{1,9})\s*/\s*(\d{1,9}))\s*$', re.I)
 RECOVERY_HEATERS = {'e1_temp': 'extruder', 'e2_temp': 'extruder1',
                     'bed_temp': 'heater_bed'}
 
@@ -42,7 +45,6 @@ class VirtualSD:
         self.next_checkpoint = 0.
         self.checkpoint_z = None
         self.checkpoint_layer = None
-        self.layer_marked = False
         self.retry_checkpoint = 0.
         # Error handling
         gcode_macro = self.printer.load_object(config, 'gcode_macro')
@@ -226,11 +228,14 @@ class VirtualSD:
         move = self.print_stats.gcode_move
         pos = move.last_position
         if (pos[3] <= before[3] or (pos[0] == before[0] and pos[1] == before[1])
-                or self.checkpoint_mode != 'auto' or not self.can_checkpoint()
-                or self.save_variables.pending is not None):
+                or self.checkpoint_mode != 'auto'):
+            return
+        # Keep live stats and the stored offset on the same extrusion,
+        # even when this move is too early (or too late) for a disk write.
+        self.print_stats.commit_layer()
+        if not self.can_checkpoint() or self.save_variables.pending is not None:
             return
         now = self.reactor.monotonic()
-        self.layer_marked = False
         layer = self.print_stats.info_current_layer
         # Ignore travel hops. Continuous sloped extrusion (vase mode)
         # keeps the timed cadence instead of syncing every segment.
@@ -577,7 +582,6 @@ class VirtualSD:
                     and current <= (self.print_stats.info_total_layer or current)):
                 self.print_stats.info_current_layer = current
             self.print_stats.explicit_layer = state.get('explicit_layer') is True
-            self.layer_marked = False
             self.checkpoint_layer = self.print_stats.info_current_layer
             self.checkpoint_z = state['movement']['last_position'][2]
             self.retry_checkpoint = 0.
@@ -678,7 +682,6 @@ class VirtualSD:
         self.next_checkpoint = 0.
         self.checkpoint_z = None
         self.checkpoint_layer = None
-        self.layer_marked = False
         self.retry_checkpoint = 0.
         self.print_stats.set_current_file(filename)
         try:
